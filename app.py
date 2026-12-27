@@ -14,7 +14,7 @@ from typing import Optional
 import edge_tts
 import requests
 from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from gtts import gTTS
 from PIL import Image, ImageDraw
 from pydantic import BaseModel
@@ -52,7 +52,7 @@ def call_gemini(prompt: str, audio_b64: Optional[str] = None) -> str:
     for model in ("gemini-2.5-flash", "gemini-2.0-flash"):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
         try:
-            r = requests.post(url, json={"contents": [{"parts": parts}]}, timeout=40)
+            r = requests.post(url, json={"contents": [{"parts": parts}]}, timeout=45)
             if r.ok:
                 return r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
         except Exception:
@@ -279,6 +279,24 @@ def make_cinematic_motion_clip(work: Path, idx: int, dur: float, out_clip: Path)
     ])
 
 
+def download_video_from_url(url: str, out_path: Path):
+    u = url.strip()
+    m = re.search(r"drive\.google\.com/(?:file/d/|open\?id=|uc\?id=)([a-zA-Z0-9_-]+)", u)
+    if m:
+        fid = m.group(1)
+        u = f"https://drive.usercontent.google.com/download?id={fid}&export=download&confirm=t"
+    with requests.get(u, stream=True, timeout=90, allow_redirects=True) as r:
+        r.raise_for_status()
+        ct = r.headers.get("Content-Type", "").lower()
+        if "text/html" in ct:
+            raise RuntimeError("Link public video nahi hai. Google Drive par 'Anyone with the link' ON karo.")
+        with open(out_path, "wb") as fp:
+            for chunk in r.iter_content(131072):
+                fp.write(chunk)
+    if not out_path.exists() or out_path.stat().st_size < 20_000:
+        raise RuntimeError("Video link se file download nahi ho paayi.")
+
+
 def build_video_job(job_id: str, command: str, user: str, base_url: str):
     JOBS[job_id] = {"status": "rendering", "step": "Writing viral script...", "topic": command, "file": None, "error": None}
     work = VIDEO_DIR / f"work_{job_id}"
@@ -349,19 +367,24 @@ def build_video_job(job_id: str, command: str, user: str, base_url: str):
         shutil.rmtree(work, ignore_errors=True)
 
 
-def edit_user_video_job(job_id: str, in_path: Path, instructions: str, preset: str, base_url: str):
-    JOBS[job_id] = {"status": "rendering", "step": "Analyzing your video & audio...", "topic": f"Edit: {instructions[:40]}", "file": None, "error": None}
+def edit_user_video_job(job_id: str, in_path: Path, instructions: str, preset: str, base_url: str, source_url: str = ""):
+    JOBS[job_id] = {"status": "rendering", "step": "Preparing your video...", "topic": f"Edit: {instructions[:40]}", "file": None, "error": None}
     work = VIDEO_DIR / f"editwork_{job_id}"
     work.mkdir(parents=True, exist_ok=True)
     try:
+        if source_url:
+            JOBS[job_id]["step"] = "Downloading video from link on cloud server..."
+            download_video_from_url(source_url, in_path)
+
+        JOBS[job_id]["step"] = "Analyzing video & speech (up to 5 min)..."
         dur = get_duration(in_path, 15.0)
         has_aud = has_audio_stream(in_path)
         audio_b64 = None
         if has_aud:
             aud_mp3 = work / "extracted.mp3"
             try:
-                run_ffmpeg(["-i", str(in_path), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "40k", "-t", "90", str(aud_mp3)])
-                if aud_mp3.exists() and aud_mp3.stat().st_size < 1_500_000:
+                run_ffmpeg(["-i", str(in_path), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "24k", "-t", "300", str(aud_mp3)])
+                if aud_mp3.exists() and aud_mp3.stat().st_size < 1_800_000:
                     audio_b64 = base64.b64encode(aud_mp3.read_bytes()).decode("ascii")
             except Exception:
                 pass
@@ -423,7 +446,7 @@ def edit_user_video_job(job_id: str, in_path: Path, instructions: str, preset: s
 
         v_filters.append("format=yuv420p")
 
-        JOBS[job_id]["step"] = "Rendering your pro-edited video..."
+        JOBS[job_id]["step"] = "Rendering pro-edited video..."
         out_name = f"edited_{job_id}.mp4"
         out_mp4 = VIDEO_DIR / out_name
         ff_args = ["-i", str(in_path), "-vf", ",".join(v_filters)]
@@ -469,10 +492,10 @@ def dashboard():
             f"<a class='btn' href='/videos/{f.name}' download>⬇ Download MP4</a></div>"
         )
     if not items:
-        items = "<p style='color:#aaa'>Abhi koi video ready nahi hai. Neeche se topic likho, apna video upload karo, ya JARVIS ko voice command do!</p>"
+        items = "<p style='color:#aaa'>Abhi koi video ready nahi hai. Upar se topic likho, apna video upload karo, ya JARVIS ko bolo!</p>"
 
     g_ok = "CONNECTED ✅" if GEMINI_API_KEY else "MISSING ❌"
-    p_ok = "REAL HD PIXABAY CLIPS ✅" if PIXABAY_API_KEY else "NOT SET ❌ (Add PIXABAY_API_KEY in Render)"
+    p_ok = "REAL HD PIXABAY CLIPS ✅" if PIXABAY_API_KEY else "NOT SET ❌"
 
     return f"""
     <html><head><meta name='viewport' content='width=device-width,initial-scale=1'>{refresh_meta}
@@ -482,12 +505,14 @@ def dashboard():
       .card{{background:#17132b;border:1px solid #4c33a8;border-radius:14px;padding:14px;margin:12px 0}}
       .btn{{display:inline-block;margin-top:8px;padding:10px 16px;background:#7c4dff;color:#fff;text-decoration:none;border:none;border-radius:10px;font-weight:bold;cursor:pointer;width:100%;text-align:center;box-sizing:border-box}}
       input,textarea,select{{width:100%;padding:10px;margin:6px 0 10px 0;border-radius:8px;border:1px solid #5c43b8;background:#0f0c20;color:#fff;box-sizing:border-box}}
+      #progWrap{{display:none;background:#0f0c20;border:1px solid #5c43b8;border-radius:8px;overflow:hidden;margin:8px 0}}
+      #progBar{{height:22px;width:0%;background:linear-gradient(90deg,#7c4dff,#00e5ff);text-align:center;font-size:12px;line-height:22px;font-weight:bold;color:#000}}
     </style></head><body>
       <h2>⚡ JARVIS Pro Auto-Video & Editing Studio</h2>
       <div class='card'>
         Gemini AI Brain: <b>{g_ok}</b><br>
         HD Footage Engine: <b>{p_ok}</b><br>
-        Connector URL: <code>/jarvis</code>
+        Upload Engine: <b>CHUNKED PRO (Up to 300MB / 5 Min) ✅</b>
       </div>
 
       <div class='card'>
@@ -499,26 +524,94 @@ def dashboard():
       </div>
 
       <div class='card'>
-        <h3>✂️ Upload & Edit My Video (AI Pro Editor)</h3>
-        <form action='/edit-video' method='post' enctype='multipart/form-data'>
-          <label>Phone se Video Select Karo (Max ~45MB):</label>
-          <input type='file' name='video' accept='video/*' required>
-          <label>Trending Style Preset:</label>
-          <select name='preset'>
-            <option value='reels'>🔥 Trending Reels / Shorts (9:16 + Viral Captions + Vibrant)</option>
-            <option value='cinematic'>🎬 Cinematic Dark Movie Look</option>
-            <option value='fast'>⚡ Fast Viral Pace (1.1x + Bold Captions)</option>
-            <option value='natural'>✨ Clean Auto-Captions Only</option>
-          </select>
-          <label>Tumhe Kaisi Editing Chahiye? (Apni Marzi Likho):</label>
-          <textarea name='instructions' rows='3' placeholder='Jaise: Trending viral Hinglish captions lagao, 9:16 vertical crop karo, bright cinematic look do...' required></textarea>
-          <button class='btn' type='submit'>🚀 START PRO AI EDITING</button>
-        </form>
+        <h3>✂️ Upload & Edit My Video (Up to 300MB / 5 Min)</h3>
+        <label>Option 1: Phone Gallery se Video Chuno (Kitni bhi badi HD/4K video):</label>
+        <input type='file' id='vidFile' accept='video/*'>
+        <label>YA Option 2: Google Drive / Direct Video Link Paste Karo (Zero Upload Data!):</label>
+        <input type='url' id='vidUrl' placeholder='https://drive.google.com/file/d/...'>
+        <label>Trending Style Preset:</label>
+        <select id='vidPreset'>
+          <option value='reels'>🔥 Trending Reels / Shorts (9:16 + Viral Captions + Vibrant)</option>
+          <option value='cinematic'>🎬 Cinematic Dark Movie Look</option>
+          <option value='fast'>⚡ Fast Viral Pace (1.1x + Bold Captions)</option>
+          <option value='natural'>✨ Clean Auto-Captions Only</option>
+        </select>
+        <label>Tumhe Kaisi Editing Chahiye? (Apni Marzi Likho):</label>
+        <textarea id='vidPrompt' rows='3' placeholder='Jaise: Trending viral Hinglish captions lagao, 9:16 vertical crop karo, bright cinematic look do...'></textarea>
+        <div id='progWrap'><div id='progBar'>0%</div></div>
+        <div id='upStatus' style='font-size:13px;color:#00e5ff;margin-bottom:6px'></div>
+        <button class='btn' id='startEditBtn' onclick='startChunkedEdit()'>🚀 START PRO AI EDITING</button>
       </div>
 
       {f"<h3>📡 Live Jobs</h3>{job_html}" if job_html else ""}
       <h3>🎬 Ready Videos (Download)</h3>
       {items}
+
+      <script>
+      async function startChunkedEdit() {{
+        const fileEl = document.getElementById('vidFile');
+        const urlVal = document.getElementById('vidUrl').value.trim();
+        const preset = document.getElementById('vidPreset').value;
+        const prompt = document.getElementById('vidPrompt').value.trim() || 'Trending viral edit with Hinglish captions';
+        const statusEl = document.getElementById('upStatus');
+        const progWrap = document.getElementById('progWrap');
+        const progBar = document.getElementById('progBar');
+        const btn = document.getElementById('startEditBtn');
+
+        if (!fileEl.files.length && !urlVal) {{
+          alert('Pehle koi video select karo ya Google Drive link paste karo!');
+          return;
+        }}
+        btn.disabled = true;
+
+        if (urlVal) {{
+          statusEl.innerText = 'Link server par bhej rahe hain...';
+          const fd = new FormData();
+          fd.append('video_url', urlVal);
+          fd.append('preset', preset);
+          fd.append('instructions', prompt);
+          await fetch('/edit-url', {{ method: 'POST', body: fd }});
+          window.location.href = '/';
+          return;
+        }}
+
+        const file = fileEl.files[0];
+        const CHUNK = 4 * 1024 * 1024;
+        const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK));
+        const uploadId = Date.now() + '_' + Math.floor(Math.random() * 9999);
+        progWrap.style.display = 'block';
+
+        try {{
+          for (let i = 0; i < totalChunks; i++) {{
+            const start = i * CHUNK;
+            const end = Math.min(file.size, start + CHUNK);
+            const fd = new FormData();
+            fd.append('upload_id', uploadId);
+            fd.append('chunk_index', String(i));
+            fd.append('total_chunks', String(totalChunks));
+            fd.append('preset', preset);
+            fd.append('instructions', prompt);
+            fd.append('chunk', file.slice(start, end), 'part.mp4');
+
+            const mbDone = (end / (1024 * 1024)).toFixed(1);
+            const mbTot = (file.size / (1024 * 1024)).toFixed(1);
+            statusEl.innerText = 'Uploading chunk ' + (i + 1) + '/' + totalChunks + ' (' + mbDone + ' / ' + mbTot + ' MB)...';
+
+            const res = await fetch('/upload-chunk', {{ method: 'POST', body: fd }});
+            if (!res.ok) throw new Error('Upload failed at chunk ' + (i + 1));
+
+            const pct = Math.round(((i + 1) / totalChunks) * 100);
+            progBar.style.width = pct + '%';
+            progBar.innerText = pct + '%';
+          }}
+          statusEl.innerText = 'Upload complete! AI Editing shuru ho gayi hai...';
+          window.location.href = '/';
+        }} catch (e) {{
+          statusEl.innerText = 'Error: ' + e.message;
+          btn.disabled = false;
+        }}
+      }}
+      </script>
     </body></html>
     """
 
@@ -531,21 +624,43 @@ def create_short_form(bg: BackgroundTasks, request: Request, topic: str = Form(.
     return RedirectResponse(url="/", status_code=303)
 
 
-@app.post("/edit-video")
-async def upload_and_edit(
+@app.post("/edit-url")
+def edit_from_url(
     bg: BackgroundTasks,
     request: Request,
-    video: UploadFile = File(...),
+    video_url: str = Form(...),
     preset: str = Form("reels"),
     instructions: str = Form("Trending viral edit with Hinglish captions")
 ):
     job_id = str(int(time.time()))
-    in_path = VIDEO_DIR / f"upload_{job_id}.mp4"
-    with open(in_path, "wb") as fp:
-        shutil.copyfileobj(video.file, fp)
+    in_path = VIDEO_DIR / f"url_{job_id}.mp4"
     base_url = PUBLIC_URL or str(request.base_url).rstrip("/")
-    bg.add_task(edit_user_video_job, job_id, in_path, instructions, preset, base_url)
-    return RedirectResponse(url="/", status_code=303)
+    bg.add_task(edit_user_video_job, job_id, in_path, instructions, preset, base_url, video_url.strip())
+    return JSONResponse({"ok": True, "job_id": job_id})
+
+
+@app.post("/upload-chunk")
+async def upload_video_chunk(
+    bg: BackgroundTasks,
+    request: Request,
+    upload_id: str = Form(...),
+    chunk_index: int = Form(...),
+    total_chunks: int = Form(...),
+    preset: str = Form("reels"),
+    instructions: str = Form("Trending viral edit with Hinglish captions"),
+    chunk: UploadFile = File(...)
+):
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", upload_id)[:40] or str(int(time.time()))
+    in_path = VIDEO_DIR / f"upload_{safe_id}.mp4"
+    mode = "wb" if chunk_index == 0 else "ab"
+    with open(in_path, mode) as fp:
+        shutil.copyfileobj(chunk.file, fp)
+
+    if chunk_index >= total_chunks - 1:
+        base_url = PUBLIC_URL or str(request.base_url).rstrip("/")
+        bg.add_task(edit_user_video_job, safe_id, in_path, instructions, preset, base_url)
+        return JSONResponse({"ok": True, "done": True})
+    return JSONResponse({"ok": True, "done": False})
 
 
 @app.get("/videos/{filename}")
@@ -567,7 +682,7 @@ def jarvis_endpoint(req: JarvisRequest, bg: BackgroundTasks, request: Request, a
     base_url = PUBLIC_URL or str(request.base_url).rstrip("/")
 
     if cmd == "PING_TEST":
-        return {"reply": "JARVIS Pro Video Studio 100% Connected! Pixabay HD Shorts aur Custom Editor ready hain."}
+        return {"reply": "JARVIS Pro Video Studio 100% Connected! Pixabay HD Shorts aur 300MB Custom Editor ready hain."}
 
     if any(k in low for k in ["video status", "video ready", "video bana kya", "वीडियो स्टेटस"]):
         if not JOBS:
