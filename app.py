@@ -49,14 +49,14 @@ def call_gemini(prompt: str, expect_json: bool = False) -> str:
         "x-goog-api-key": GEMINI_API_KEY,
     }
     payload: Dict[str, Any] = {
-        "contents": [{"parts": [{"text": prompt}]}],
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.75},
     }
     if expect_json:
         payload["generationConfig"]["responseMimeType"] = "application/json"
 
     for model in models:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        url = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={GEMINI_API_KEY}" if GEMINI_API_KEY.startswith("AQ.") else f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
             r = requests.post(url, headers=headers, json=payload, timeout=30)
             if r.status_code == 200:
