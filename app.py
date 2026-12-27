@@ -319,10 +319,10 @@ def build_video_job(job_id: str, command: str, user: str, base_url: str):
         JOBS[job_id]["step"] = "Generating human-like Hindi voiceover..."
         audio_path = work / "voice.mp3"
         generate_voiceover(narration, audio_path)
-        total_dur = get_duration(audio_path, 18.0)
+        total_dur = max(get_duration(audio_path, 35.0), 30.0)
 
         JOBS[job_id]["step"] = "Downloading Real HD Pixabay Clips..."
-        per_clip = total_dur / len(keywords)
+        per_clip = max(total_dur / max(len(keywords), 1), 5.0)
         clip_paths = []
         used_ids = set()
         for i, kw in enumerate(keywords):
@@ -354,7 +354,7 @@ def build_video_job(job_id: str, command: str, user: str, base_url: str):
             "-i", str(audio_path),
             "-vf", f"subtitles={ass_path.as_posix()}",
             "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2",
-            "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
+            "-c:a", "aac", "-b:a", "128k", "-t", f"{total_dur:.2f}", "-movflags", "+faststart",
             str(out_mp4)
         ])
 
