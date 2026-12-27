@@ -6,7 +6,6 @@ import re
 import shutil
 import smtplib
 import subprocess
-import textwrap
 import time
 from email.message import EmailMessage
 from pathlib import Path
@@ -17,13 +16,13 @@ import requests
 from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from gtts import gTTS
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 from pydantic import BaseModel
 
 app = FastAPI(title="JARVIS Pro Video Studio")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-PEXELS_API_KEY = os.getenv("PEXELS_API_KEY", "").strip()
+PIXABAY_API_KEY = os.getenv("PIXABAY_API_KEY", "").strip()
 SECRET_TOKEN = os.getenv("JARVIS_SECRET_TOKEN", "").strip()
 GMAIL_USER = os.getenv("GMAIL_USER", "").strip()
 GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "").strip()
@@ -47,16 +46,17 @@ class JarvisRequest(BaseModel):
 def call_gemini(prompt: str, audio_b64: Optional[str] = None) -> str:
     if not GEMINI_API_KEY:
         return ""
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
     parts = [{"text": prompt}]
     if audio_b64:
         parts.append({"inline_data": {"mime_type": "audio/mp3", "data": audio_b64}})
-    try:
-        r = requests.post(url, json={"contents": [{"parts": parts}]}, timeout=40)
-        if r.ok:
-            return r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-    except Exception:
-        pass
+    for model in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
+        try:
+            r = requests.post(url, json={"contents": [{"parts": parts}]}, timeout=40)
+            if r.ok:
+                return r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+        except Exception:
+            pass
     return ""
 
 
@@ -130,7 +130,7 @@ def has_audio_stream(media_path: Path) -> bool:
 def generate_voiceover(text: str, out_mp3: Path):
     clean = re.sub(r"[*_`#]", "", text).strip() or "JARVIS Pro Video ready hai!"
     try:
-        asyncio.run(edge_tts.Communicate(clean, "hi-IN-MadhurNeural", rate="+6%").save(str(out_mp3)))
+        asyncio.run(edge_tts.Communicate(clean, "hi-IN-MadhurNeural", rate="+7%").save(str(out_mp3)))
         if out_mp3.exists() and out_mp3.stat().st_size > 1500:
             return
     except Exception:
@@ -143,9 +143,7 @@ def ass_ts(sec: float) -> str:
     h = int(sec // 3600)
     m = int((sec % 3600) // 60)
     s = int(sec % 60)
-    cs = int(round((sec - int(sec)) * 100))
-    if cs >= 100:
-        cs = 99
+    cs = min(99, int(round((sec - int(sec)) * 100)))
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
@@ -175,7 +173,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     if hk:
         lines.append(f"Dialogue: 1,{ass_ts(0.0)},{ass_ts(3.2)},Hook,,0,0,0,,{hk}")
 
-    for idx, c in enumerate(captions):
+    for c in captions:
         st = float(c.get("start", 0.0))
         en = float(c.get("end", st + 1.5))
         txt = clean_ass_text(str(c.get("text", ""))).upper()
@@ -183,12 +181,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             continue
         words = txt.split()
         if len(words) >= 2:
-            hi = words[-1]
-            rest = " ".join(words[:-1])
-            styled = f"{{\\c&HFFFFFF&}}{rest} {{\\c&H00E5FF&}}{hi}"
+            styled = f"{{\\c&HFFFFFF&}}{' '.join(words[:-1])} {{\\c&H00E5FF&}}{words[-1]}"
         else:
             styled = f"{{\\c&H00E5FF&}}{txt}"
-        lines.append(f"Dialogue: 0,{ass_ts(st)},{ass_ts(en)},Viral,,0,0,0,,{{\\fscx92\\fscy92\\t(0,90,\\fscx104\\fscy104)}}{styled}")
+        lines.append(
+            f"Dialogue: 0,{ass_ts(st)},{ass_ts(en)},Viral,,0,0,0,,"
+            f"{{\\fscx92\\fscy92\\t(0,90,\\fscx104\\fscy104)}}{styled}"
+        )
 
     out_ass.write_text("\n".join(lines), encoding="utf-8")
 
@@ -199,40 +198,53 @@ def build_auto_captions_from_text(text: str, total_dur: float) -> list:
         return [{"start": 0.0, "end": total_dur, "text": "JARVIS STUDIO"}]
     chunks = [" ".join(words[i:i + 3]) for i in range(0, len(words), 3)]
     step = total_dur / max(1, len(chunks))
-    out = []
-    for i, ch in enumerate(chunks):
-        out.append({"start": i * step, "end": (i + 1) * step, "text": ch})
-    return out
+    return [{"start": i * step, "end": (i + 1) * step, "text": ch} for i, ch in enumerate(chunks)]
 
 
-def fetch_pexels_clip(keyword: str, out_raw: Path) -> bool:
-    if not PEXELS_API_KEY:
+def fetch_pixabay_clip(keyword: str, out_raw: Path, used_ids: set) -> bool:
+    if not PIXABAY_API_KEY:
         return False
-    try:
-        r = requests.get(
-            "https://api.pexels.com/videos/search",
-            headers={"Authorization": PEXELS_API_KEY},
-            params={"query": keyword, "orientation": "portrait", "per_page": 4},
-            timeout=12
-        )
-        if not r.ok:
-            return False
-        videos = r.json().get("videos", [])
-        for v in videos:
-            files = sorted(v.get("video_files", []), key=lambda x: abs((x.get("height") or 0) - 1280))
-            for f in files:
-                link = f.get("link")
-                w = f.get("width") or 0
-                if link and 360 <= w <= 1280:
-                    vr = requests.get(link, stream=True, timeout=20)
-                    if vr.ok:
-                        with open(out_raw, "wb") as fp:
-                            for chunk in vr.iter_content(65536):
-                                fp.write(chunk)
-                        if out_raw.stat().st_size > 30_000:
-                            return True
-    except Exception:
-        pass
+    queries = [keyword.strip()]
+    parts = keyword.strip().split()
+    if len(parts) > 1:
+        queries.append(parts[0])
+    queries.append("cinematic abstract")
+
+    for q in queries:
+        if not q:
+            continue
+        try:
+            r = requests.get(
+                "https://pixabay.com/api/videos/",
+                params={"key": PIXABAY_API_KEY, "q": q[:90], "per_page": 8, "safesearch": "true"},
+                timeout=12
+            )
+            if not r.ok:
+                continue
+            hits = r.json().get("hits", [])
+            for hit in hits:
+                hid = hit.get("id")
+                if hid in used_ids:
+                    continue
+                vids = hit.get("videos", {})
+                link = None
+                for size_key in ("medium", "small", "tiny", "large"):
+                    cand = vids.get(size_key, {}).get("url")
+                    if cand:
+                        link = cand
+                        break
+                if not link:
+                    continue
+                vr = requests.get(link, stream=True, timeout=22)
+                if vr.ok:
+                    with open(out_raw, "wb") as fp:
+                        for chunk in vr.iter_content(65536):
+                            fp.write(chunk)
+                    if out_raw.exists() and out_raw.stat().st_size > 30_000:
+                        used_ids.add(hid)
+                        return True
+        except Exception:
+            continue
     return False
 
 
@@ -275,33 +287,34 @@ def build_video_job(job_id: str, command: str, user: str, base_url: str):
         prompt = (
             f"Create a super engaging 22-second viral YouTube Shorts / Instagram Reels plan for: '{command}'. "
             "Return ONLY valid JSON: "
-            '{"title":"Catchy 3-5 word English hook","narration":"Punchy energetic Hinglish voiceover (50-65 words, natural human tone, Roman Hinglish only so captions stay clean)","keywords":["cinematic English visual search 1","visual 2","visual 3","visual 4","visual 5"]}. '
-            "Use pure ASCII Roman Hinglish in narration (no Devanagari, no emojis)."
+            '{"title":"Catchy 3-4 word English hook","narration":"Energetic human-style Roman Hinglish voiceover in 50-65 words (pure ASCII Roman Hindi, no emojis)","keywords":["simple 1-2 word English stock video query 1","query 2","query 3","query 4","query 5"]}. '
+            "Use simple Pixabay-friendly English keywords like 'galaxy space', 'earth orbit', 'astronaut', 'nebula stars'."
         )
         plan = parse_json_block(call_gemini(prompt))
         title = str(plan.get("title") or "MIND BLOWING FACTS").strip()
-        narration = str(plan.get("narration") or f"Kya aapko pata hai {command} ke baare mein ek hairaan karne wala sach? Dekhte rahiye aakhir tak kyunki aakhiri fact aapka dimaag hila dega!").strip()
+        narration = str(plan.get("narration") or f"Kya aapko pata hai {command} ke baare mein ek hairaan karne wala sach? Aakhir tak dekhna kyunki last fact aapka dimaag hila dega!").strip()
         keywords = plan.get("keywords")
         if not isinstance(keywords, list) or len(keywords) < 3:
-            keywords = ["cinematic galaxy space", "earth from space", "nebula stars cosmos", "astronaut space", "futuristic light dark"]
+            keywords = ["galaxy space", "earth space", "nebula stars", "astronaut", "universe cosmos"]
         keywords = [str(k) for k in keywords[:5]]
 
-        JOBS[job_id]["step"] = "Generating human-like voiceover..."
+        JOBS[job_id]["step"] = "Generating human-like Hindi voiceover..."
         audio_path = work / "voice.mp3"
         generate_voiceover(narration, audio_path)
         total_dur = get_duration(audio_path, 18.0)
 
-        JOBS[job_id]["step"] = "Fetching HD B-roll & building scenes..."
+        JOBS[job_id]["step"] = "Downloading Real HD Pixabay Clips..."
         per_clip = total_dur / len(keywords)
         clip_paths = []
+        used_ids = set()
         for i, kw in enumerate(keywords):
             raw_dl = work / f"raw_{i}.mp4"
             norm_clip = work / f"clip_{i}.mp4"
-            if fetch_pexels_clip(kw, raw_dl):
+            if fetch_pixabay_clip(kw, raw_dl, used_ids):
                 run_ffmpeg([
                     "-stream_loop", "-1", "-i", str(raw_dl),
                     "-t", f"{per_clip:.2f}",
-                    "-vf", "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=24,eq=contrast=1.08:saturation=1.22,format=yuv420p",
+                    "-vf", "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=24,eq=contrast=1.08:saturation=1.24,format=yuv420p",
                     "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2", "-an", str(norm_clip)
                 ])
             else:
@@ -355,15 +368,15 @@ def edit_user_video_job(job_id: str, in_path: Path, instructions: str, preset: s
 
         JOBS[job_id]["step"] = "AI Director planning pro edit & captions..."
         plan_prompt = (
-            f"You are a pro Reels/Shorts video editor. User edit request: '{instructions}'. Preset: '{preset}'. Video duration: {dur:.1f}s. "
-            "If audio is attached, transcribe the spoken words into short punchy 2-4 word Roman Hinglish/English viral captions with accurate start/end timestamps in seconds. "
+            f"You are a pro Reels/Shorts video editor. User request: '{instructions}'. Preset: '{preset}'. Duration: {dur:.1f}s. "
+            "If audio is attached, transcribe spoken speech into short punchy 2-4 word Roman Hinglish/English viral captions with accurate start/end timestamps in seconds. "
             "Return ONLY valid JSON: "
-            '{"crop_9_16":true,"color_style":"vibrant|cinematic|warm|bw|natural","speed":1.0,"hook_text":"optional short 3-word top hook or empty","captions":[{"start":0.0,"end":1.8,"text":"SHORT WORDS"}]}. '
+            '{"crop_9_16":true,"color_style":"vibrant|cinematic|warm|bw|natural","speed":1.0,"hook_text":"optional 3-word top hook or empty","captions":[{"start":0.0,"end":1.8,"text":"SHORT WORDS"}]}. '
             "Keep speed between 0.9 and 1.3. Pure ASCII text only."
         )
         plan = parse_json_block(call_gemini(plan_prompt, audio_b64=audio_b64))
 
-        crop_9_16 = bool(plan.get("crop_9_16", preset in ("reels", "viral")))
+        crop_9_16 = bool(plan.get("crop_9_16", preset in ("reels", "fast")))
         color_style = str(plan.get("color_style") or ("cinematic" if preset == "cinematic" else "vibrant"))
         try:
             speed = float(plan.get("speed", 1.1 if preset == "fast" else 1.0))
@@ -373,9 +386,7 @@ def edit_user_video_job(job_id: str, in_path: Path, instructions: str, preset: s
         hook_text = str(plan.get("hook_text") or "")
         caps = plan.get("captions") if isinstance(plan.get("captions"), list) else []
 
-        if preset == "bw":
-            color_style = "bw"
-        elif preset == "cinematic":
+        if preset == "cinematic":
             color_style = "cinematic"
 
         v_filters = []
@@ -443,7 +454,7 @@ def dashboard():
     refresh_meta = "<meta http-equiv='refresh' content='6'>" if any_rendering else ""
 
     job_html = ""
-    for jid, j in list(JOBS.items())[-5:][::-1]:
+    for _, j in list(JOBS.items())[-5:][::-1]:
         st = j.get("status")
         badge = "⏳ RENDERING..." if st == "rendering" else ("✅ READY" if st == "ready" else "❌ ERROR")
         err = f"<div style='color:#ff7b7b;font-size:13px;margin-top:4px'>{j.get('error')}</div>" if j.get("error") else ""
@@ -458,10 +469,10 @@ def dashboard():
             f"<a class='btn' href='/videos/{f.name}' download>⬇ Download MP4</a></div>"
         )
     if not items:
-        items = "<p style='color:#aaa'>Abhi koi video saved nahi hai. Upar se apna video edit karo ya JARVIS ko bolo: <b>'Space facts par shorts video banao'</b></p>"
+        items = "<p style='color:#aaa'>Abhi koi video ready nahi hai. Neeche se topic likho, apna video upload karo, ya JARVIS ko voice command do!</p>"
 
     g_ok = "CONNECTED ✅" if GEMINI_API_KEY else "MISSING ❌"
-    p_ok = "REAL HD CLIPS ✅" if PEXELS_API_KEY else "MOTION MODE (Add free PEXELS_API_KEY for real 4K stock clips)"
+    p_ok = "REAL HD PIXABAY CLIPS ✅" if PIXABAY_API_KEY else "NOT SET ❌ (Add PIXABAY_API_KEY in Render)"
 
     return f"""
     <html><head><meta name='viewport' content='width=device-width,initial-scale=1'>{refresh_meta}
@@ -480,6 +491,14 @@ def dashboard():
       </div>
 
       <div class='card'>
+        <h3>✨ Instant Viral Shorts Banao (Topic Likho)</h3>
+        <form action='/create-short' method='post'>
+          <input type='text' name='topic' placeholder='Jaise: Space ke 3 shocking facts, Black hole mystery...' required>
+          <button class='btn' type='submit'>🎬 GENERATE VIRAL SHORTS</button>
+        </form>
+      </div>
+
+      <div class='card'>
         <h3>✂️ Upload & Edit My Video (AI Pro Editor)</h3>
         <form action='/edit-video' method='post' enctype='multipart/form-data'>
           <label>Phone se Video Select Karo (Max ~45MB):</label>
@@ -492,7 +511,7 @@ def dashboard():
             <option value='natural'>✨ Clean Auto-Captions Only</option>
           </select>
           <label>Tumhe Kaisi Editing Chahiye? (Apni Marzi Likho):</label>
-          <textarea name='instructions' rows='3' placeholder='Jaise: Trending viral Hinglish captions lagao, 9:16 vertical crop karo, bright cinematic look do aur top par SHOCKING hook likho...' required></textarea>
+          <textarea name='instructions' rows='3' placeholder='Jaise: Trending viral Hinglish captions lagao, 9:16 vertical crop karo, bright cinematic look do...' required></textarea>
           <button class='btn' type='submit'>🚀 START PRO AI EDITING</button>
         </form>
       </div>
@@ -502,6 +521,14 @@ def dashboard():
       {items}
     </body></html>
     """
+
+
+@app.post("/create-short")
+def create_short_form(bg: BackgroundTasks, request: Request, topic: str = Form(...)):
+    job_id = str(int(time.time()))
+    base_url = PUBLIC_URL or str(request.base_url).rstrip("/")
+    bg.add_task(build_video_job, job_id, topic.strip(), "Yogesh", base_url)
+    return RedirectResponse(url="/", status_code=303)
 
 
 @app.post("/edit-video")
@@ -540,7 +567,7 @@ def jarvis_endpoint(req: JarvisRequest, bg: BackgroundTasks, request: Request, a
     base_url = PUBLIC_URL or str(request.base_url).rstrip("/")
 
     if cmd == "PING_TEST":
-        return {"reply": "JARVIS Pro Video Studio 100% Connected! Auto-Video aur Custom Editor ready hain."}
+        return {"reply": "JARVIS Pro Video Studio 100% Connected! Pixabay HD Shorts aur Custom Editor ready hain."}
 
     if any(k in low for k in ["video status", "video ready", "video bana kya", "वीडियो स्टेटस"]):
         if not JOBS:
@@ -555,7 +582,7 @@ def jarvis_endpoint(req: JarvisRequest, bg: BackgroundTasks, request: Request, a
     if any(k in low for k in ["video banao", "video bana do", "shorts banao", "reel banao", "auto video", "वीडियो बनाओ", "वीडियो बना दो"]):
         job_id = str(int(time.time()))
         bg.add_task(build_video_job, job_id, cmd, req.user or "Yogesh", base_url)
-        return {"reply": f"Shuru kar diya {req.user}! 30 second mein trending captions aur voiceover ke saath HD Shorts ready ho jayega."}
+        return {"reply": f"Shuru kar diya {req.user}! 30-40 second mein real HD clips aur viral captions ke saath Shorts ready ho jayega."}
 
     if any(k in low for k in ["gmail", "email", "mail bhejo", "send mail"]):
         parsed = parse_json_block(call_gemini(
