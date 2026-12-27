@@ -1,0 +1,294 @@
+import asyncio
+import json
+import os
+import re
+import smtplib
+import subprocess
+import textwrap
+import time
+from email.message import EmailMessage
+from pathlib import Path
+from typing import Optional
+
+import edge_tts
+import requests
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse
+from PIL import Image, ImageDraw, ImageFont
+from pydantic import BaseModel
+
+app = FastAPI(title="JARVIS Cloud Bridge")
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+SECRET_TOKEN = os.getenv("JARVIS_SECRET_TOKEN", "").strip()
+GMAIL_USER = os.getenv("GMAIL_USER", "").strip()
+GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "").strip()
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+
+VIDEO_DIR = Path("/tmp/jarvis_videos")
+VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+JOBS = {}
+
+
+class JarvisRequest(BaseModel):
+    command: str
+    user: Optional[str] = "Yogesh"
+    assistant: Optional[str] = "J.A.R.V.I.S"
+    source: Optional[str] = "jarvis"
+    timestamp: Optional[int] = None
+
+
+def call_gemini(prompt: str) -> str:
+    if not GEMINI_API_KEY:
+        return ""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    payload = {"contents": [{"parts": [{"text": prompt}]}]}
+    try:
+        r = requests.post(url, json=payload, timeout=18)
+        if r.ok:
+            return r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def parse_json_block(text: str) -> dict:
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        return {}
+    try:
+        return json.loads(m.group(0))
+    except Exception:
+        return {}
+
+
+def send_direct_gmail(to_email: str, subject: str, body: str) -> tuple[bool, str]:
+    if not GMAIL_USER or not GMAIL_APP_PASSWORD:
+        return False, "Direct Gmail ke liye Render mein GMAIL_USER aur GMAIL_APP_PASSWORD set karo."
+    if "@" not in to_email:
+        return False, "Sahi email address bolo (jaise dost@gmail.com)."
+    try:
+        msg = EmailMessage()
+        msg["From"] = GMAIL_USER
+        msg["To"] = to_email.strip()
+        msg["Subject"] = subject.strip() or "Message from JARVIS"
+        msg.set_content(body.strip())
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as smtp:
+            smtp.login(GMAIL_USER, GMAIL_APP_PASSWORD)
+            smtp.send_message(msg)
+        return True, f"Done! {to_email} ko seedha Gmail bhej diya hai."
+    except Exception as e:
+        return False, f"Gmail send error: {str(e)[:70]}"
+
+
+def send_telegram_alert(text: str) -> bool:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return False
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+        r = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": text}, timeout=10)
+        return r.ok
+    except Exception:
+        return False
+
+
+def get_font(size: int):
+    for p in [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]:
+        if os.path.exists(p):
+            return ImageFont.truetype(p, size)
+    return ImageFont.load_default()
+
+
+def render_slide(out_path: Path, title: str, caption: str, idx: int, total: int):
+    w, h = 720, 1280
+    palettes = [
+        ((15, 12, 41), (48, 43, 99), (0, 229, 255)),
+        ((20, 10, 45), (75, 25, 110), (199, 125, 255)),
+        ((10, 28, 42), (18, 65, 92), (72, 239, 168)),
+        ((32, 12, 36), (92, 24, 72), (255, 140, 200)),
+    ]
+    c1, c2, accent = palettes[idx % len(palettes)]
+    img = Image.new("RGB", (w, h), c1)
+    draw = ImageDraw.Draw(img)
+
+    for y in range(h):
+        ratio = y / h
+        r = int(c1[0] + (c2[0] - c1[0]) * ratio)
+        g = int(c1[1] + (c2[1] - c1[1]) * ratio)
+        b = int(c1[2] + (c2[2] - c1[2]) * ratio)
+        draw.line([(0, y), (w, y)], fill=(r, g, b))
+
+    draw.rounded_rectangle([40, 80, w - 40, h - 80], radius=36, outline=accent, width=5)
+    draw.rectangle([70, 175, w - 70, 181], fill=accent)
+
+    draw.text((75, 115), f"JARVIS STUDIO  |  SCENE {idx + 1}/{total}", fill=accent, font=get_font(28))
+
+    y_pos = 230
+    for line in textwrap.wrap(title.upper()[:60], width=22)[:3]:
+        draw.text((75, y_pos), line, fill=(255, 255, 255), font=get_font(44))
+        y_pos += 58
+
+    clean_cap = caption.encode("ascii", "ignore").decode("ascii").strip() or caption
+    y_pos = 500
+    for line in textwrap.wrap(clean_cap[:190], width=24)[:7]:
+        draw.text((75, y_pos), line, fill=(235, 242, 255), font=get_font(42))
+        y_pos += 60
+
+    draw.text((75, h - 145), "AUTO-GENERATED BY JARVIS CLOUD", fill=accent, font=get_font(24))
+    img.save(out_path)
+
+
+def get_audio_duration(audio_path: Path) -> float:
+    try:
+        out = subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(audio_path)
+        ], text=True).strip()
+        return max(6.0, float(out))
+    except Exception:
+        return 18.0
+
+
+def build_video_job(job_id: str, command: str, user: str, base_url: str):
+    JOBS[job_id] = {"status": "rendering", "topic": command, "file": None, "error": None}
+    work = VIDEO_DIR / f"work_{job_id}"
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        prompt = (
+            f"Create a punchy 20-second vertical YouTube Shorts script for: '{command}'. "
+            "Return ONLY valid JSON: "
+            '{"title": "Short English Title", "narration": "Natural spoken Hindi/Hinglish voiceover in 45-60 words", '
+            '"slides": ["Short English/Hinglish slide 1", "Slide 2", "Slide 3", "Slide 4"]}. '
+            "No markdown, no emojis in slides."
+        )
+        plan = parse_json_block(call_gemini(prompt))
+        title = str(plan.get("title") or "JARVIS Shorts").strip()
+        narration = str(plan.get("narration") or f"Hello {user}! Aaj hum baat karenge {command} ke baare mein. Ye video JARVIS Cloud Engine ne automatic banaya hai!").strip()
+        slides = plan.get("slides")
+        if not isinstance(slides, list) or len(slides) < 2:
+            slides = [
+                f"Topic: {command[:50]}",
+                "Script & Hindi AI Voice generated automatically.",
+                "Rendered in HD on JARVIS Cloud Engine.",
+                f"Ready to upload for {user}!"
+            ]
+        slides = [str(s) for s in slides[:5]]
+
+        audio_path = work / "voice.mp3"
+        asyncio.run(edge_tts.Communicate(narration, "hi-IN-MadhurNeural").save(str(audio_path)))
+        duration = get_audio_duration(audio_path)
+        per_slide = duration / len(slides)
+
+        concat_lines = []
+        for i, text in enumerate(slides):
+            img_path = work / f"slide_{i}.png"
+            render_slide(img_path, title, text, i, len(slides))
+            concat_lines.append(f"file '{img_path.as_posix()}'")
+            concat_lines.append(f"duration {per_slide:.2f}")
+        concat_lines.append(f"file '{(work / f'slide_{len(slides) - 1}.png').as_posix()}'")
+
+        list_file = work / "slides.txt"
+        list_file.write_text("\n".join(concat_lines), encoding="utf-8")
+
+        out_name = f"jarvis_{job_id}.mp4"
+        out_mp4 = VIDEO_DIR / out_name
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(list_file),
+            "-i", str(audio_path), "-vf", "fps=24,format=yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+            "-shortest", str(out_mp4)
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        video_link = f"{base_url}/videos/{out_name}"
+        JOBS[job_id] = {"status": "ready", "topic": title, "file": out_name, "url": video_link, "error": None}
+        send_telegram_alert(f"🎬 JARVIS Video Ready!\nTitle: {title}\nDownload: {video_link}")
+    except Exception as e:
+        JOBS[job_id] = {"status": "failed", "topic": command, "file": None, "error": str(e)[:120]}
+
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard():
+    files = sorted(VIDEO_DIR.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+    items = ""
+    for f in files[:15]:
+        items += f"<div class='card'><b>{f.name}</b><br><video src='/videos/{f.name}' controls width='260'></video><br><a class='btn' href='/videos/{f.name}' download>Download MP4</a></div>"
+    if not items:
+        items = "<p>Abhi koi video nahi bana hai. JARVIS mein bolo: <b>'Space facts par video banao'</b></p>"
+    g_ok = "CONNECTED ✅" if GEMINI_API_KEY else "MISSING ❌"
+    m_ok = "CONNECTED ✅" if (GMAIL_USER and GMAIL_APP_PASSWORD) else "OPTIONAL (Not set)"
+    t_ok = "CONNECTED ✅" if (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID) else "OPTIONAL (Not set)"
+    return f"""
+    <html><head><meta name='viewport' content='width=device-width,initial-scale=1'>
+    <title>JARVIS Cloud Bridge</title>
+    <style>
+      body{{background:#0d0b1a;color:#eef;font-family:sans-serif;padding:18px;max-width:620px;margin:auto}}
+      .card{{background:#191530;border:1px solid #5c3dc9;border-radius:14px;padding:14px;margin:12px 0}}
+      .btn{{display:inline-block;margin-top:8px;padding:8px 14px;background:#7c4dff;color:#fff;text-decoration:none;border-radius:8px}}
+    </style></head><body>
+      <h2>⚡ JARVIS Cloud Bridge & Auto-Video Studio</h2>
+      <div class='card'>Gemini Brain: <b>{g_ok}</b><br>Direct Gmail: <b>{m_ok}</b><br>Telegram Alerts: <b>{t_ok}</b><br>Webhook: <code>/jarvis</code></div>
+      <h3>🎬 Generated Videos</h3>
+      {items}
+    </body></html>
+    """
+
+
+@app.get("/videos/{filename}")
+def serve_video(filename: str):
+    safe = Path(filename).name
+    target = VIDEO_DIR / safe
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="Video not found")
+    return FileResponse(target, media_type="video/mp4", filename=safe)
+
+
+@app.post("/jarvis")
+def jarvis_endpoint(req: JarvisRequest, bg: BackgroundTasks, request: Request, authorization: Optional[str] = Header(default=None)):
+    if SECRET_TOKEN and authorization != f"Bearer {SECRET_TOKEN}":
+        raise HTTPException(status_code=401, detail="Invalid Secret Token")
+
+    cmd = req.command.strip()
+    low = cmd.lower()
+    base_url = PUBLIC_URL or str(request.base_url).rstrip("/")
+
+    if cmd == "PING_TEST":
+        return {"reply": "JARVIS Cloud Bridge 100% Connected! Auto-Video aur Direct Tools ready hain."}
+
+    if any(k in low for k in ["video status", "video ready", "video bana kya", "वीडियो स्टेटस"]):
+        if not JOBS:
+            return {"reply": "Abhi koi video task chal nahi raha hai. Bolo 'Space par video banao'."}
+        j = JOBS[list(JOBS.keys())[-1]]
+        if j["status"] == "ready":
+            return {"reply": f"Video ready hai: {j['topic']}! Apna Render link khol kar download kar lo."}
+        if j["status"] == "rendering":
+            return {"reply": "Video abhi render ho raha hai, 15 second baad check karo."}
+        return {"reply": f"Video banane mein dikkat aayi: {j.get('error')}"}
+
+    if any(k in low for k in ["video banao", "video bana do", "shorts banao", "reel banao", "auto video", "वीडियो बनाओ", "वीडियो बना दो"]):
+        job_id = str(int(time.time()))
+        bg.add_task(build_video_job, job_id, cmd, req.user or "Yogesh", base_url)
+        return {"reply": f"Shuru kar diya {req.user}! 25-30 second mein HD Shorts video ready ho jayega."}
+
+    if any(k in low for k in ["gmail", "email", "mail bhejo", "send mail"]):
+        parsed = parse_json_block(call_gemini(
+            f"Extract email fields from: '{cmd}'. Return ONLY JSON: "
+            '{"to":"email@domain.com","subject":"Short subject","body":"Polite complete message"}'
+        ))
+        _, msg = send_direct_gmail(
+            str(parsed.get("to", "")),
+            str(parsed.get("subject", "Message from JARVIS")),
+            str(parsed.get("body", cmd))
+        )
+        return {"reply": msg}
+
+    if "telegram" in low:
+        ok = send_telegram_alert(f"JARVIS ({req.user}): {cmd}")
+        return {"reply": "Telegram par bhej diya!" if ok else "Telegram ke liye Render mein TELEGRAM_BOT_TOKEN aur TELEGRAM_CHAT_ID set karo."}
+
+    ans = call_gemini(f"Reply in 2 short friendly Hinglish lines to {req.user}: {cmd}")
+    return {"reply": ans or "Cloud Bridge active hai!"}
