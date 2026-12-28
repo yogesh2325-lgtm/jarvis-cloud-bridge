@@ -197,6 +197,8 @@ def generate_pro_voice(text: str, out_raw: str) -> Tuple[bool, str]:
             err_log.append(f"ElevenLabs err: {str(e)[:50]}")
 
     for voice_name, pitch in [("hi-IN-MadhurNeural", "-2Hz"), ("hi-IN-SwaraNeural", "+0Hz")]:
+        # Fallback voice if primary fails
+        fallback_voice = "en-IN-NeerjaNeural"
         try:
             async def _run():
                 comm = edge_tts.Communicate(clean_txt, voice=voice_name, rate="+6%", pitch=pitch)
