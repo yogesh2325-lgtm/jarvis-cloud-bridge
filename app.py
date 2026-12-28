@@ -15,9 +15,9 @@ import edge_tts
 from fastapi import FastAPI, Request, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from gemini_helper import call_gemini, call_gemini_vision
-from web_brain import answer_tutor, answer_web_ai, answer_busy_caller, plan_screen_action
+from web_brain import answer_tutor, answer_web_ai, answer_busy_caller, plan_screen_action, plan_master_command
 
-app = FastAPI(title="JARVIS Pro Studio v5.3")
+app = FastAPI(title="JARVIS Pro Studio v6.0")
 
 SECRET_TOKEN = os.environ.get("JARVIS_TOKEN", "yogesh123").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -1048,43 +1048,62 @@ async def jarvis_webhook(request: Request):
     if not msg or low in ("test", "ping", "hello test"):
         return {
             "ok": True,
-            "reply": "JARVIS Pro Studio v5.3 connected hai Yogesh! Screen Agent + Tutor + Live Web AI + Pro Reels sab ready hain.",
+            "reply": "JARVIS v6.0 True AI Brain connected hai Yogesh! Ab har command khud analyze karke execute karunga.",
+            "steps": [],
         }
 
-    if any(k in low for k in ["bani", "status", "ready", "kya hua", "check reel"]):
-        latest = list(JOBS.values())[-1] if JOBS else None
-        if latest:
-            if latest.get("done") and latest.get("video"):
-                return {
-                    "ok": True,
-                    "reply": f"Yogesh, '{latest['topic']}' Pro Reel ready hai! Download link: https://jarvis-cloud-bridge-9hu8.onrender.com/videos/{latest['video']}",
-                }
-            return {"ok": True, "reply": f"Status ({latest['topic']}): {latest['status']}"}
-        return {"ok": True, "reply": "Abhi koi active reel nahi hai Yogesh. Topic bolo, main Pro HD Reel bana deta hoon!"}
-
+    # Direct URL Reel Clone shortcut
     url_match = re.search(r"https?://\S+", msg)
-    if url_match:
+    if url_match and any(k in low for k in ["reel", "video", "short", "bana", "clone", "copy"]):
         url = url_match.group(0)
         jid = uuid.uuid4().hex[:8]
         JOBS[jid] = {"id": jid, "topic": "Link-to-Reel", "status": "Analyzing link...", "done": False, "video": ""}
         threading.Thread(target=run_link_to_reel_job, args=(jid, url), daemon=True).start()
-        return {"ok": True, "reply": "Link mil gaya Yogesh! Pro v5.3 style mein nayi HD Reel ban rahi hai."}
+        return {"ok": True, "reply": "Link mil gaya Yogesh! Pro v6.0 style mein nayi HD Reel ban rahi hai.", "steps": []}
 
-    is_tutor = mode == "tutor" or any(k in low for k in ["ncert", "rbse", "class 10", "scienceverse", "chapter", "path", "paath"])
-    if is_tutor and mode != "video":
-        return {"ok": True, "reply": answer_tutor(msg)}
+    # Master AI Brain Orchestrator (Analyzes EVERY command!)
+    if mode == "brain_plan":
+        plan = plan_master_command(
+            msg,
+            str(body.get("active_app", "")),
+            str(body.get("installed_apps", "")),
+        )
+        intent = str(plan.get("intent", "CHAT")).upper()
+        steps = plan.get("steps") if isinstance(plan.get("steps"), list) else []
+        reply = str(plan.get("reply", "")).strip()
 
-    has_vid_word = any(k in low for k in ["short", "reel", "video", "वीडियो", "रील"])
-    has_make_word = any(k in low for k in ["bana", "bna", "create", "creat", "make", "generate", "बना"])
-    if mode == "video" or (has_vid_word and has_make_word):
-        topic = clean_topic(msg)
-        start_short_task(topic)
-        return {
-            "ok": True,
-            "reply": f"Shuru kar diya Yogesh! '{topic}' par Pro v5.3 HD Reel Render Studio mein ban rahi hai. 1 minute baad 'reel bani kya' bolna!",
-        }
+        if intent == "CREATE_REEL":
+            topic = str(plan.get("topic") or clean_topic(msg)).strip()
+            start_short_task(topic)
+            return {
+                "ok": True,
+                "reply": f"Shuru kar diya Yogesh! '{topic}' par Pro v6.0 HD Reel ban rahi hai. 1 minute baad 'reel bani kya' bolna!",
+                "steps": [],
+            }
 
-    return {"ok": True, "reply": answer_web_ai(msg)}
+        if intent == "REEL_STATUS":
+            latest = list(JOBS.values())[-1] if JOBS else None
+            if latest:
+                if latest.get("done") and latest.get("video"):
+                    return {
+                        "ok": True,
+                        "reply": f"Yogesh, '{latest['topic']}' Pro Reel ready hai! Link: https://jarvis-cloud-bridge-9hu8.onrender.com/videos/{latest['video']}",
+                        "steps": [],
+                    }
+                return {"ok": True, "reply": f"Status ({latest['topic']}): {latest['status']}", "steps": []}
+            return {"ok": True, "reply": "Abhi koi active reel nahi hai Yogesh. Topic bolo, main Pro HD Reel bana deta hoon!", "steps": []}
+
+        if intent == "TUTOR":
+            return {"ok": True, "reply": answer_tutor(msg), "steps": steps}
+
+        if intent == "WEB_SEARCH":
+            sq = str(plan.get("search_query") or msg).strip()
+            return {"ok": True, "reply": answer_web_ai(sq), "steps": steps}
+
+        return {"ok": True, "reply": reply or "Theek hai Yogesh!", "steps": steps}
+
+    # Legacy fallback for direct webhook calls without mode
+    return {"ok": True, "reply": answer_web_ai(msg), "steps": []}
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -1092,7 +1111,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>JARVIS Pro Studio v5.3</title>
+<title>JARVIS Pro Studio v6.0</title>
 <style>
   body { background:#090616; color:#f3efff; font-family:system-ui,sans-serif; margin:0; padding:16px; }
   .wrap { max-width:680px; margin:0 auto; }
@@ -1114,7 +1133,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="wrap">
-  <h1>⚡ JARVIS Pro Editor Studio v5.3</h1>
+  <h1>⚡ JARVIS Pro Editor Studio v6.0</h1>
   <div class="card status">
     Director AI: <b>__GEMINI_STATUS__</b><br>
     Studio Voice: <b>__VOICE_STATUS__</b><br>

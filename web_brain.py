@@ -141,12 +141,12 @@ RULES:
    - If you see a search bar or fake search box ("What do you want to listen to?", "Search", EDIT box) and you have NOT typed the query yet, return action "TYPE" with its index, clean "text", and "submit": true.
    - After search results appear, TAP the actual song/video item (NEVER tap the EditText search box again).
    - Once the requested song/video is playing or the task is complete, return action "DONE" with a short natural Hinglish message!
-3. For messaging/social/shopping apps (Instagram, Flipkart, Amazon, Settings, etc.):
+3. For messaging/social/shopping apps (Instagram, WhatsApp, Flipkart, Amazon, Settings, etc.):
    - Navigate cleanly step by step: Search -> Open profile/item -> Type/Tap -> Done.
 4. SAFETY RULE: NEVER tap final money/delete buttons ("Pay Now", "Place Order", "Buy Now", "Delete", "Uninstall"). Stop on that screen and return "DONE" telling Yogesh to confirm manually.
 5. ANTI-LOOP: Check PREVIOUS STEPS DONE. Never repeat the exact same failed TAP or TYPE twice. If needed item isn't visible, use "SCROLL_DOWN".
 
-Return ONLY valid JSON (no markdown, no extra text):
+Return ONLY valid JSON:
 {{
   "thought": "short 1-line reasoning",
   "action": "TAP" | "TYPE" | "OPEN_APP" | "SCROLL_DOWN" | "SCROLL_UP" | "BACK" | "ENTER" | "WAIT" | "DONE" | "FAIL",
@@ -170,4 +170,70 @@ Return ONLY valid JSON (no markdown, no extra text):
         "thought": "AI response parse fallback",
         "action": "FAIL",
         "message": f"Screen AI abhi respond nahi kar paya ({err[:45]}). Dobara try karo.",
+    }
+
+
+def plan_master_command(user_msg: str, active_app: str, installed_apps: str):
+    prompt = f"""You are JARVIS v6.0 — the Master AI Brain of Yogesh's Android phone.
+Analyze Yogesh's request deeply (even with Hinglish, Hindi, voice typos, or multi-step instructions) and decide the EXACT intent and executable step-by-step tool plan!
+
+USER COMMAND: "{user_msg}"
+CURRENT ACTIVE APP: {active_app or "unknown"}
+INSTALLED APPS ON PHONE: {installed_apps[:1000] or "Chrome, YouTube, Spotify, Instagram, WhatsApp, Flipkart, Camera, Settings"}
+
+AVAILABLE DEVICE TOOLS (you can chain multiple steps in "steps" array!):
+1. {{"tool": "CAMERA_PHOTO", "front": false, "delay_sec": 5}} -> Opens camera, waits delay_sec seconds, auto-clicks photo! Use for ANY photo/selfie request (with or without delay).
+2. {{"tool": "OPEN_CAMERA", "front": false}} -> Only open camera without clicking.
+3. {{"tool": "VIDEO_CAMERA"}} -> Open video recording camera.
+4. {{"tool": "WAIT", "seconds": 5}} -> Pause between steps (1..30 sec).
+5. {{"tool": "CALL_SIM1", "target": "Papa or 98xxxxxxxx"}} -> Direct SIM 1 phone call (NO dial pad).
+6. {{"tool": "OPEN_APP", "app_name": "Instagram"}} -> Just launch an app.
+7. {{"tool": "SCREEN_AGENT", "app_name": "Spotify", "goal": "Search and play song udi udi"}} -> Human-like screen reading agent for ANY in-app task (Spotify song play, Instagram DM/search, WhatsApp msg, Flipkart/Amazon search, YouTube play, app settings, etc.)! Fix obvious spelling typos inside "goal".
+8. {{"tool": "INCOGNITO_SEARCH", "query": "black hole"}} -> Chrome Incognito tab + auto search.
+9. {{"tool": "YOUTUBE_COMMENT", "target": "Mr Indian Hacker latest", "comment": "mast video hai"}} -> Open YT video & post comment.
+10. {{"tool": "FLASHLIGHT", "on": true}} -> Torch ON/OFF.
+11. {{"tool": "VOLUME", "action": "up"|"down"|"max"|"silent"|"vibrate"|"normal"}}
+12. {{"tool": "ALARM", "hour": 6, "minute": 30}} -> 24-hour format.
+13. {{"tool": "TIMER", "seconds": 300}}
+14. {{"tool": "SETTINGS", "panel": "wifi"|"bluetooth"|"display"|"location"|"airplane"|"battery"|"main"}}
+15. {{"tool": "MAPS", "destination": "Jaipur"}}
+16. {{"tool": "PHONE_STATS", "stat": "battery"|"storage"|"time"|"date"}}
+17. {{"tool": "BUSY_MODE", "on": true}} -> Enable/disable Missed Call Busy AI SMS mode.
+18. {{"tool": "OPEN_URL", "url": "https://scienceverse-10.onrender.com/"}} -> Open ScienceVerse (pass yk2325yk), Render Video Studio (https://jarvis-cloud-bridge-9hu8.onrender.com), or any URL.
+19. {{"tool": "SYSTEM_ACTION", "action": "home"|"back"|"recents"|"notifications"|"lock"|"screenshot"}}
+
+INTENT TYPES (choose ONE):
+- "DEVICE_ACTION": Phone control, camera, calls, apps, Spotify/Insta/Chrome/YT actions, screenshots, multi-step automations.
+- "CREATE_REEL": User wants to CREATE/GENERATE a video/reel/short (NEVER send this to YouTube! Set "topic" cleanly).
+- "REEL_STATUS": User asks if their generated reel/video is ready.
+- "TUTOR": Class 10 NCERT/RBSE Science/study chapter explanation (if user also mentions ScienceVerse/website/3D, include OPEN_URL step for https://scienceverse-10.onrender.com/).
+- "WEB_SEARCH": Latest news, weather, live scores, prices, current internet facts (set "search_query").
+- "CHAT": Normal conversation, advice, coding, math, general Q&A (write full helpful Hinglish answer in "reply").
+
+RULES:
+- Never refuse a phone command just because phrasing is new — map it smartly to tools or SCREEN_AGENT!
+- For DEVICE_ACTION, keep "reply" super short (1 friendly Hinglish confirmation line).
+- Return ONLY valid JSON (no markdown fences):
+{{
+  "intent": "DEVICE_ACTION" | "CREATE_REEL" | "REEL_STATUS" | "TUTOR" | "WEB_SEARCH" | "CHAT",
+  "reply": "Natural Hinglish reply for Yogesh",
+  "topic": "",
+  "search_query": "",
+  "steps": []
+}}"""
+
+    raw, err = call_gemini(prompt, expect_json=True)
+    if raw:
+        try:
+            cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
+            m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+            obj = json.loads(m.group(0) if m else cleaned)
+            if isinstance(obj, dict) and obj.get("intent"):
+                return obj
+        except Exception:
+            pass
+    return {
+        "intent": "CHAT",
+        "reply": f"Brain AI abhi respond nahi kar paya ({err[:45]}). Ek baar dobara bolo Yogesh!",
+        "steps": [],
     }
