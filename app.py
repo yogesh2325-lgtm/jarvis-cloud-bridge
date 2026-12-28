@@ -870,7 +870,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="wrap">
-  <h1>⚡ JARVIS Pro Editor Studio v4.2</h1>
+  <h1>⚡ JARVIS Pro Editor Studio v4.3</h1>
   <div class="card status">
     Director AI: <b>__GEMINI_STATUS__</b><br>
     Studio Voice: <b>__VOICE_STATUS__</b><br>
