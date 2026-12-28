@@ -14,8 +14,9 @@ import requests
 import edge_tts
 from fastapi import FastAPI, Request, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
+from gemini_helper import call_gemini, call_gemini_vision
 
-app = FastAPI(title="JARVIS Pro Studio v4.0")
+app = FastAPI(title="JARVIS Pro Studio v4.4")
 
 SECRET_TOKEN = os.environ.get("JARVIS_TOKEN", "yogesh123").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -31,7 +32,6 @@ VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 JOBS: Dict[str, Dict[str, Any]] = {}
-LAST_GEMINI_ERROR = ""
 
 
 def cleanup_old_videos(keep: int = 10):
@@ -41,65 +41,6 @@ def cleanup_old_videos(keep: int = 10):
             old.unlink()
         except Exception:
             pass
-
-
-def call_gemini(prompt: str, expect_json: bool = False) -> Tuple[str, str]:
-    global LAST_GEMINI_ERROR
-    if not GEMINI_API_KEY:
-        LAST_GEMINI_ERROR = "GEMINI_API_KEY env var empty hai"
-        return "", LAST_GEMINI_ERROR
-
-    models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
-    payload: Dict[str, Any] = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.7},
-    }
-    if expect_json:
-        payload["generationConfig"]["responseMimeType"] = "application/json"
-
-    is_aq = GEMINI_API_KEY.startswith("AQ.")
-    endpoints = []
-    for m in models:
-        if is_aq:
-            endpoints.append((
-                f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent?key={GEMINI_API_KEY}",
-                {"Content-Type": "application/json"},
-                f"vertex/{m}",
-            ))
-            endpoints.append((
-                f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}",
-                {"Content-Type": "application/json"},
-                f"gla/{m}",
-            ))
-        else:
-            endpoints.append((
-                f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}",
-                {"Content-Type": "application/json"},
-                f"gla/{m}",
-            ))
-
-    last_err = "Unknown Gemini error"
-    for url, headers, tag in endpoints:
-        try:
-            r = requests.post(url, headers=headers, json=payload, timeout=35)
-            if r.status_code == 200:
-                data = r.json()
-                cands = data.get("candidates", [])
-                if cands:
-                    parts = cands[0].get("content", {}).get("parts", [])
-                    txt = "".join(p.get("text", "") for p in parts).strip()
-                    if txt:
-                        LAST_GEMINI_ERROR = ""
-                        return txt, ""
-                last_err = f"{tag}: empty response"
-            else:
-                snippet = r.text[:140].replace("\n", " ")
-                last_err = f"{tag} HTTP {r.status_code}: {snippet}"
-        except Exception as e:
-            last_err = f"{tag} exc: {str(e)[:90]}"
-
-    LAST_GEMINI_ERROR = last_err
-    return "", last_err
 
 
 def clean_topic(raw: str) -> str:
@@ -132,7 +73,7 @@ STRICT RULES:
 4. Har scene mein ye 3 exact fields hon:
    - "voice_hi": Conversational, dramatic Hindi narration Devanagari script mein (11 se 15 shabd, bolne mein natural aur smooth, koi emoji/asterisk/bracket nahi).
    - "caption_hinglish": WAHI exact line Hinglish (sirf English A-Z letters aur numbers) mein, word-for-word match karti hui, koi emoji nahi.
-   - "visuals": 2 alag specific English stock video search keywords ki list (2-3 words each), jo us scene ke visual se 100% match karein (jaise ["human brain neuron glow", "mri scan medical"]).
+   - "visuals": 2 alag specific English stock video search keywords ki list (2-3 words each), jo us scene ke visual se 100% match karein.
 
 Sirf valid JSON object return karo is exact format mein:
 {{
@@ -187,9 +128,23 @@ def get_duration(path: str, default: float = 4.5) -> float:
             stderr=subprocess.DEVNULL,
         ).decode().strip()
         val = float(out)
-        return val if val > 0.5 else default
+        return val if val > 0.4 else default
     except Exception:
         return default
+
+
+def has_audio_stream(path: str) -> bool:
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "a",
+                "-show_entries", "stream=codec_type", "-of", "csv=p=0", path,
+            ],
+            stderr=subprocess.DEVNULL,
+        ).decode().strip()
+        return bool(out)
+    except Exception:
+        return False
 
 
 def master_voice_audio(in_mp3: str, out_wav: str) -> str:
@@ -211,8 +166,6 @@ def generate_pro_voice(text: str, out_raw: str) -> Tuple[bool, str]:
         return False, "Empty voice text"
 
     err_log = []
-
-    # 1. ElevenLabs Studio Human Voice (Best Quality)
     if ELEVENLABS_API_KEY:
         try:
             r = requests.post(
@@ -242,7 +195,6 @@ def generate_pro_voice(text: str, out_raw: str) -> Tuple[bool, str]:
         except Exception as e:
             err_log.append(f"ElevenLabs err: {str(e)[:50]}")
 
-    # 2. Microsoft Edge Neural Hindi Voice (Free High-Quality Narrator)
     for voice_name, pitch in [("hi-IN-MadhurNeural", "-2Hz"), ("hi-IN-SwaraNeural", "+0Hz")]:
         try:
             async def _run():
@@ -274,16 +226,13 @@ def download_pexels_clip(query: str, out_path: str, used_ids: set) -> bool:
             vid_key = f"pxl_{vid.get('id')}"
             if vid_key in used_ids:
                 continue
-            files = vid.get("video_files", [])
-            # Prefer portrait HD 720-1080p
             files = sorted(
-                [f for f in files if f.get("file_type") == "video/mp4" and f.get("link")],
+                [f for f in vid.get("video_files", []) if f.get("file_type") == "video/mp4" and f.get("link")],
                 key=lambda f: abs((f.get("width") or 720) - 720),
             )
             if not files:
                 continue
-            url = files[0]["link"]
-            vr = requests.get(url, stream=True, timeout=25)
+            vr = requests.get(files[0]["link"], stream=True, timeout=25)
             if vr.status_code == 200:
                 with open(out_path, "wb") as f:
                     for ch in vr.iter_content(65536):
@@ -351,6 +300,42 @@ def fetch_hd_clip(query: str, out_path: str, used_ids: set) -> bool:
     return False
 
 
+def download_video_from_url(url: str, out_path: str) -> Tuple[bool, str]:
+    u = url.strip()
+    if not u:
+        return False, "URL empty hai"
+    m = re.search(r"/file/d/([a-zA-Z0-9_-]+)", u)
+    if m:
+        u = f"https://drive.google.com/uc?export=download&id={m.group(1)}"
+
+    # Try yt-dlp first for Instagram / YouTube / social reel links
+    if any(dom in u.lower() for dom in ["instagram.com", "youtu.be", "youtube.com", "tiktok.com", "facebook.com", "fb.watch"]):
+        try:
+            cmd = [
+                "yt-dlp", "-f", "best[height<=720][ext=mp4]/best[ext=mp4]/best",
+                "--no-playlist", "--max-filesize", "80M",
+                "-o", out_path, u,
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=55)
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 20000:
+                return True, ""
+            return False, "Link download block hua (Insta login limit) — trending reel file sidhe upload karo!"
+        except Exception as e:
+            return False, f"Link download fail: {str(e)[:60]}"
+
+    try:
+        r = requests.get(u, stream=True, timeout=60)
+        if r.status_code == 200:
+            with open(out_path, "wb") as f:
+                for ch in r.iter_content(131072):
+                    f.write(ch)
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 20000:
+                return True, ""
+    except Exception as e:
+        return False, f"Direct download error: {str(e)[:60]}"
+    return False, "Video link se download nahi ho paya"
+
+
 def fmt_ass_time(sec: float) -> str:
     sec = max(0.0, sec)
     h = int(sec // 3600)
@@ -366,7 +351,6 @@ def build_hormozi_ass(caption_text: str, duration: float, ass_path: str, top_bad
     if not words:
         words = ["WATCH", "THIS"]
 
-    # Proportional timing per word (based on word length + speech weight)
     weights = [max(len(w), 2) + 1.5 for w in words]
     total_w = sum(weights)
     times = []
@@ -391,12 +375,10 @@ Style: Badge,DejaVu Sans,34,&H0000EAFF,&H00FFFFFF,&H00000000,&HB0000000,-1,0,0,0
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lines = [header]
-
     if top_badge:
         safe_b = top_badge.replace("{", "").replace("}", "")
         lines.append(f"Dialogue: 1,0:00:00.00,{fmt_ass_time(duration)},Badge,,0,0,0,,{safe_b}\n")
 
-    # Group into 3-word lines, highlight EACH active word in electric yellow with pop scale
     group_size = 3
     for g_start in range(0, len(words), group_size):
         g_words = words[g_start:g_start + group_size]
@@ -416,27 +398,42 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         f.writelines(lines)
 
 
-def render_fast_shot(clip_path: str, dur: float, out_mp4: str, shot_idx: int) -> bool:
+def render_fast_shot(
+    clip_path: str,
+    dur: float,
+    out_mp4: str,
+    shot_idx: int,
+    start_sec: float = 0.0,
+    contrast: float = 1.10,
+    saturation: float = 1.24,
+    brightness: float = -0.03,
+    use_vignette: bool = True,
+    keep_audio: bool = False,
+) -> bool:
     if clip_path and os.path.exists(clip_path):
-        inputs = ["-stream_loop", "-1", "-i", clip_path]
+        if start_sec > 0.0:
+            inputs = ["-ss", f"{start_sec:.2f}", "-stream_loop", "-1", "-i", clip_path]
+        else:
+            inputs = ["-stream_loop", "-1", "-i", clip_path]
     else:
         inputs = ["-f", "lavfi", "-i", f"color=c=#110924:s=800x1422:d={dur:.2f}"]
 
-    # Smooth dynamic drift alternating direction per cut (fast & memory-safe on Render)
     if shot_idx % 2 == 0:
         crop_expr = "crop=720:1280:'max(0,min(iw-720,(iw-720)/2+30*sin(t*0.9)))':'max(0,min(ih-1280,(ih-1280)/2-22*cos(t*0.7)))'"
     else:
         crop_expr = "crop=720:1280:'max(0,min(iw-720,(iw-720)/2-30*sin(t*0.9)))':'max(0,min(ih-1280,(ih-1280)/2+22*cos(t*0.7)))'"
 
+    vig = ",vignette=PI/5" if use_vignette else ""
     vf = (
         f"scale=800:1422:force_original_aspect_ratio=increase,crop=800:1422,"
-        f"{crop_expr},fps=30,eq=contrast=1.10:saturation=1.24:brightness=-0.03,vignette=PI/5"
+        f"{crop_expr},fps=30,eq=contrast={contrast:.2f}:saturation={saturation:.2f}:brightness={brightness:.2f}{vig}"
     )
+    audio_flags = ["-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"] if keep_audio else ["-an"]
     cmd = [
         "ffmpeg", "-y", "-threads", "2", *inputs,
         "-t", f"{dur:.2f}",
         "-vf", vf,
-        "-an",
+        *audio_flags,
         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
         out_mp4,
     ]
@@ -521,6 +518,220 @@ def mix_ambient_bgm(in_video: str, out_video: str) -> bool:
     return res.returncode == 0 and os.path.exists(out_video) and os.path.getsize(out_video) > 20000
 
 
+def detect_scene_cuts(ref_path: str, total_dur: float) -> List[Tuple[float, float]]:
+    cuts = [0.0]
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-i", ref_path, "-t", f"{total_dur:.2f}", "-vf", "select='gt(scene,0.28)',showinfo", "-f", "null", "-"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=35,
+        )
+        txt = proc.stderr.decode("utf-8", errors="ignore")
+        for m in re.finditer(r"pts_time:([0-9.]+)", txt):
+            t = float(m.group(1))
+            if t - cuts[-1] >= 1.15 and t < (total_dur - 0.8):
+                cuts.append(t)
+                if len(cuts) >= 14:
+                    break
+    except Exception:
+        pass
+
+    if len(cuts) < 3:
+        # Smooth viral beat-pacing fallback (~2.3s per cut)
+        cuts = []
+        step = max(1.8, min(2.6, total_dur / max(3, int(total_dur / 2.3))))
+        cur = 0.0
+        while cur < total_dur - 0.8 and len(cuts) < 14:
+            cuts.append(cur)
+            cur += step
+
+    segments = []
+    for i, t0 in enumerate(cuts):
+        t1 = cuts[i + 1] if i + 1 < len(cuts) else total_dur
+        if t1 - t0 >= 0.6:
+            segments.append((t0, t1))
+    return segments or [(0.0, total_dur)]
+
+
+def analyze_reference_look(ref_path: str, ref_dur: float, work_dir: str) -> Dict[str, Any]:
+    style = {"contrast": 1.12, "saturation": 1.24, "brightness": -0.02, "vignette": True, "style_name": "Viral High-Contrast"}
+    f1 = os.path.join(work_dir, "rf1.jpg")
+    f2 = os.path.join(work_dir, "rf2.jpg")
+    for idx, ts in enumerate([ref_dur * 0.25, ref_dur * 0.65]):
+        out_f = f1 if idx == 0 else f2
+        subprocess.run(
+            ["ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", ref_path, "-frames:v", "1", "-vf", "scale=480:-1", "-q:v", "4", out_f],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+    prompt = """Analyze these 2 frames from a trending Instagram Reel.
+Return ONLY valid JSON with FFmpeg color grading values to match its exact visual vibe:
+{
+  "style_name": "2-3 word style name",
+  "contrast": 1.12,
+  "saturation": 1.25,
+  "brightness": -0.02,
+  "vignette": true
+}
+Keep contrast between 0.95 and 1.28, saturation between 0.85 and 1.45, brightness between -0.08 and 0.08."""
+    raw, _ = call_gemini_vision(prompt, [f1, f2], expect_json=True)
+    if raw:
+        try:
+            cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
+            m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+            obj = json.loads(m.group(0) if m else cleaned)
+            style["contrast"] = max(0.95, min(1.28, float(obj.get("contrast", 1.12))))
+            style["saturation"] = max(0.85, min(1.45, float(obj.get("saturation", 1.24))))
+            style["brightness"] = max(-0.08, min(0.08, float(obj.get("brightness", -0.02))))
+            style["vignette"] = bool(obj.get("vignette", True))
+            sn = str(obj.get("style_name", "Viral Reel Look")).strip()[:30]
+            if sn:
+                style["style_name"] = sn
+        except Exception:
+            pass
+    return style
+
+
+def run_clone_style_job(job_id: str, my_path: str, my_url: str, ref_path: str, ref_url: str, audio_mode: str, caption_text: str):
+    work_dir = tempfile.mkdtemp(prefix="jarvis_clone_")
+    try:
+        src_my = my_path
+        if not src_my and my_url:
+            JOBS[job_id]["status"] = "Tumhari raw video download ho rahi hai..."
+            src_my = os.path.join(work_dir, "my_src.mp4")
+            ok, err = download_video_from_url(my_url, src_my)
+            if not ok:
+                JOBS[job_id]["status"] = f"❌ Tumhari video error: {err}"
+                JOBS[job_id]["done"] = True
+                return
+
+        src_ref = ref_path
+        if not src_ref and ref_url:
+            JOBS[job_id]["status"] = "Trending reference reel download ho rahi hai..."
+            src_ref = os.path.join(work_dir, "ref_src.mp4")
+            ok, err = download_video_from_url(ref_url, src_ref)
+            if not ok:
+                JOBS[job_id]["status"] = f"❌ Reference reel error: {err}"
+                JOBS[job_id]["done"] = True
+                return
+
+        if not src_my or not os.path.exists(src_my) or not src_ref or not os.path.exists(src_ref):
+            JOBS[job_id]["status"] = "❌ Dono videos (Tumhari video + Reference reel) zaroori hain."
+            JOBS[job_id]["done"] = True
+            return
+
+        ref_dur = min(45.0, max(4.0, get_duration(src_ref, 15.0)))
+        my_dur = max(2.0, get_duration(src_my, 15.0))
+
+        JOBS[job_id]["status"] = "Gemini Vision + FFmpeg trending reel ke cuts & color style analyze kar rahe hain..."
+        segments = detect_scene_cuts(src_ref, ref_dur)
+        look = analyze_reference_look(src_ref, ref_dur, work_dir)
+
+        JOBS[job_id]["status"] = f"Style mil gaya ({look['style_name']})! {len(segments)} matched cuts render ho rahe hain..."
+        keep_my_audio = audio_mode in ("orig", "mix") and has_audio_stream(src_my)
+        part_files = []
+        n_segs = len(segments)
+        for idx, (t0, t1) in enumerate(segments):
+            seg_dur = max(0.6, t1 - t0)
+            max_start = max(0.0, my_dur - seg_dur - 0.1)
+            start_pos = (idx / max(1, n_segs)) * max_start if max_start > 0.2 else 0.0
+            part_out = os.path.join(work_dir, f"p_{idx}.mp4")
+            ok = render_fast_shot(
+                src_my, seg_dur, part_out, idx,
+                start_sec=start_pos,
+                contrast=look["contrast"],
+                saturation=look["saturation"],
+                brightness=look["brightness"],
+                use_vignette=look["vignette"],
+                keep_audio=keep_my_audio,
+            )
+            if ok:
+                part_files.append(part_out)
+
+        if not part_files:
+            JOBS[job_id]["status"] = "❌ Clone render fail hua."
+            JOBS[job_id]["done"] = True
+            return
+
+        concat_txt = os.path.join(work_dir, "clone_concat.txt")
+        with open(concat_txt, "w", encoding="utf-8") as f:
+            for pf in part_files:
+                f.write(f"file '{pf}'\n")
+
+        merged = os.path.join(work_dir, "clone_merged.mp4")
+        subprocess.run(
+            ["ffmpeg", "-y", "-threads", "2", "-f", "concat", "-safe", "0", "-i", concat_txt, "-c", "copy", merged],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+        # Optional Hormozi pop captions
+        vis_ready = merged
+        if caption_text.strip():
+            JOBS[job_id]["status"] = "Pop captions apply ho rahe hain..."
+            ass_name = "clone_cap.ass"
+            build_hormozi_ass(caption_text.strip(), ref_dur, os.path.join(work_dir, ass_name))
+            captioned = os.path.join(work_dir, "clone_cap.mp4")
+            cmd_cap = [
+                "ffmpeg", "-y", "-threads", "2", "-i", merged,
+                "-vf", f"ass={ass_name}",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "copy", captioned,
+            ]
+            if subprocess.run(cmd_cap, cwd=work_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                vis_ready = captioned
+
+        JOBS[job_id]["status"] = "Trending audio sync aur final master ho raha hai..."
+        filename = f"cloned_reel_{int(time.time())}.mp4"
+        final_path = str(VIDEOS_DIR / filename)
+        ref_has_aud = has_audio_stream(src_ref)
+        my_has_aud = has_audio_stream(vis_ready)
+
+        if audio_mode == "ref" and ref_has_aud:
+            cmd_fin = [
+                "ffmpeg", "-y", "-threads", "2",
+                "-i", vis_ready, "-i", src_ref,
+                "-t", f"{ref_dur:.2f}",
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-shortest",
+                final_path,
+            ]
+            subprocess.run(cmd_fin, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif audio_mode == "mix" and ref_has_aud and my_has_aud:
+            cmd_fin = [
+                "ffmpeg", "-y", "-threads", "2",
+                "-i", vis_ready, "-i", src_ref,
+                "-t", f"{ref_dur:.2f}",
+                "-filter_complex", "[1:a]volume=0.28[bg];[0:a][bg]amix=inputs=2:duration=first:normalize=0[aout]",
+                "-map", "0:v:0", "-map", "[aout]",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
+                final_path,
+            ]
+            subprocess.run(cmd_fin, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            shutil.copyfile(vis_ready, final_path)
+
+        if not os.path.exists(final_path) or os.path.getsize(final_path) < 10000:
+            shutil.copyfile(vis_ready, final_path)
+
+        cleanup_old_videos()
+        aud_tag = "Ref Trending Audio" if (audio_mode == "ref" and ref_has_aud) else ("Mixed Audio" if audio_mode == "mix" else "Original Audio")
+        JOBS[job_id]["status"] = f"✅ Style Cloned! ({int(ref_dur)}s | {len(part_files)} Cuts | {look['style_name']} | {aud_tag})"
+        JOBS[job_id]["video"] = filename
+        JOBS[job_id]["done"] = True
+    except Exception as e:
+        JOBS[job_id]["status"] = f"❌ Clone error: {str(e)[:85]}"
+        JOBS[job_id]["done"] = True
+    finally:
+        for p in (my_path, ref_path):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def run_viral_shorts_job(job_id: str, topic: str):
     work_dir = tempfile.mkdtemp(prefix="jarvis_v4_")
     try:
@@ -547,7 +758,7 @@ def run_viral_shorts_job(job_id: str, topic: str):
 
             ok_tts, v_info = generate_pro_voice(sc["voice_hi"], raw_mp3)
             if not ok_tts:
-                JOBS[job_id]["status"] = f"❌ Voice fail hui ({v_info}). ElevenLabs key add karo ya retry karo."
+                JOBS[job_id]["status"] = f"❌ Voice fail hui ({v_info})."
                 JOBS[job_id]["done"] = True
                 return
             voice_engine_used = v_info
@@ -556,17 +767,7 @@ def run_viral_shorts_job(job_id: str, topic: str):
             ok_c1 = fetch_hd_clip(sc["visuals"][0], c1, used_ids)
             ok_c2 = fetch_hd_clip(sc["visuals"][1], c2, used_ids)
 
-            ok_render = render_pro_scene(
-                c1 if ok_c1 else "",
-                c2 if ok_c2 else "",
-                audio_ready,
-                sc["caption_hinglish"],
-                badge,
-                scene_out,
-                work_dir,
-                idx,
-            )
-            if ok_render:
+            if render_pro_scene(c1 if ok_c1 else "", c2 if ok_c2 else "", audio_ready, sc["caption_hinglish"], badge, scene_out, work_dir, idx):
                 scene_mp4s.append(scene_out)
 
         if not scene_mp4s:
@@ -583,8 +784,7 @@ def run_viral_shorts_job(job_id: str, topic: str):
         merged_raw = os.path.join(work_dir, "merged.mp4")
         subprocess.run(
             ["ffmpeg", "-y", "-threads", "2", "-f", "concat", "-safe", "0", "-i", concat_txt, "-c", "copy", merged_raw],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
 
         filename = f"pro_reel_{int(time.time())}.mp4"
@@ -611,8 +811,7 @@ def run_link_to_reel_job(job_id: str, url: str):
         try:
             out = subprocess.check_output(
                 ["yt-dlp", "--dump-json", "--no-download", url],
-                stderr=subprocess.DEVNULL,
-                timeout=25,
+                stderr=subprocess.DEVNULL, timeout=25,
             ).decode()
             info = json.loads(out.splitlines()[0])
             title = info.get("title") or info.get("description", "")[:90]
@@ -633,15 +832,12 @@ def run_edit_video_job(job_id: str, input_path: str, drive_url: str, style: str,
         src = input_path
         if not src and drive_url:
             JOBS[job_id]["status"] = "Video link se download ho raha hai..."
-            dl_url = drive_url.strip()
-            m = re.search(r"/file/d/([a-zA-Z0-9_-]+)", dl_url)
-            if m:
-                dl_url = f"https://drive.google.com/uc?export=download&id={m.group(1)}"
             src = os.path.join(work_dir, "input.mp4")
-            r = requests.get(dl_url, stream=True, timeout=60)
-            with open(src, "wb") as f:
-                for ch in r.iter_content(131072):
-                    f.write(ch)
+            ok, err = download_video_from_url(drive_url, src)
+            if not ok:
+                JOBS[job_id]["status"] = f"❌ {err}"
+                JOBS[job_id]["done"] = True
+                return
 
         if not src or not os.path.exists(src):
             JOBS[job_id]["status"] = "❌ Video file nahi mili"
@@ -689,9 +885,9 @@ def start_short_task(topic: str) -> str:
 
 @app.get("/", response_class=HTMLResponse)
 def studio_home():
-    key_mode = "AQ (Vertex Express)" if GEMINI_API_KEY.startswith("AQ.") else ("AIza (AI Studio)" if GEMINI_API_KEY else "MISSING ❌")
+    key_mode = "AQ (Live Auto-Discovery)" if GEMINI_API_KEY.startswith("AQ.") else ("AIza (AI Studio)" if GEMINI_API_KEY else "MISSING ❌")
     voice_st = "ELEVENLABS STUDIO HUMAN VOICE ✅" if ELEVENLABS_API_KEY else "EDGE NEURAL HINDI + MIC MASTERING ✅"
-    footage_st = "PEXELS 9:16 + PIXABAY HD ✅" if PEXELS_API_KEY else "PIXABAY HD (Pexels key add karne par 2x better)"
+    footage_st = "PEXELS 9:16 + PIXABAY HD ✅" if PEXELS_API_KEY else "PIXABAY HD ✅"
     return (
         HTML_PAGE
         .replace("__GEMINI_STATUS__", f"READY ({key_mode})")
@@ -762,6 +958,33 @@ async def upload_chunk(
     return {"ok": True}
 
 
+@app.post("/api/start_clone")
+async def api_start_clone(request: Request):
+    data = await request.json()
+    my_uid = re.sub(r"[^a-zA-Z0-9_-]", "", str(data.get("my_upload_id", "")))
+    ref_uid = re.sub(r"[^a-zA-Z0-9_-]", "", str(data.get("ref_upload_id", "")))
+    my_url = str(data.get("my_url", "")).strip()
+    ref_url = str(data.get("ref_url", "")).strip()
+    audio_mode = str(data.get("audio_mode", "ref")).strip()
+    caption = str(data.get("caption", "")).strip()
+
+    my_path = str(UPLOADS_DIR / f"{my_uid}.part") if my_uid else ""
+    ref_path = str(UPLOADS_DIR / f"{ref_uid}.part") if ref_uid else ""
+    if my_path and not os.path.exists(my_path):
+        my_path = ""
+    if ref_path and not os.path.exists(ref_path):
+        ref_path = ""
+
+    jid = uuid.uuid4().hex[:8]
+    JOBS[jid] = {"id": jid, "topic": "🎯 Reference Reel Clone", "status": "Queued...", "done": False, "video": ""}
+    threading.Thread(
+        target=run_clone_style_job,
+        args=(jid, my_path, my_url, ref_path, ref_url, audio_mode, caption),
+        daemon=True,
+    ).start()
+    return {"ok": True, "job_id": jid}
+
+
 @app.post("/api/start_edit")
 async def api_start_edit(request: Request):
     data = await request.json()
@@ -808,7 +1031,7 @@ async def jarvis_webhook(request: Request):
     if not msg or low in ("test", "ping", "hello test"):
         return {
             "ok": True,
-            "reply": "JARVIS Pro Studio v4.0 connected hai Yogesh! Real Facts + Studio Voice + Pop Captions ready hain.",
+            "reply": "JARVIS Pro Studio v4.4 connected hai Yogesh! Real Facts + Studio Voice + Reference Reel Style Clone ready hain.",
         }
 
     if any(k in low for k in ["bani", "status", "ready", "kya hua", "check reel"]):
@@ -828,14 +1051,14 @@ async def jarvis_webhook(request: Request):
         jid = uuid.uuid4().hex[:8]
         JOBS[jid] = {"id": jid, "topic": "Link-to-Reel", "status": "Analyzing link...", "done": False, "video": ""}
         threading.Thread(target=run_link_to_reel_job, args=(jid, url), daemon=True).start()
-        return {"ok": True, "reply": "Link mil gaya Yogesh! Pro v4.0 style mein nayi HD Reel ban rahi hai."}
+        return {"ok": True, "reply": "Link mil gaya Yogesh! Pro v4.4 style mein nayi HD Reel ban rahi hai."}
 
     if any(k in low for k in ["short", "reel", "video", "bana"]):
         topic = clean_topic(msg)
         start_short_task(topic)
         return {
             "ok": True,
-            "reply": f"Shuru kar diya Yogesh! '{topic}' par Pro v4.0 HD Reel (real facts + fast cuts + pop captions) ban rahi hai.",
+            "reply": f"Shuru kar diya Yogesh! '{topic}' par Pro v4.4 HD Reel ban rahi hai.",
         }
 
     ai_reply, ai_err = call_gemini(
@@ -843,7 +1066,7 @@ async def jarvis_webhook(request: Request):
     )
     if ai_reply:
         return {"ok": True, "reply": ai_reply}
-    return {"ok": True, "reply": f"Cloud AI abhi connect nahi hua ({ai_err[:60]}). Studio mein Test AI dabakar key check karo."}
+    return {"ok": True, "reply": f"Cloud AI abhi connect nahi hua ({ai_err[:60]})."}
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -851,15 +1074,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>JARVIS Pro Studio v4.0</title>
+<title>JARVIS Pro Studio v4.4</title>
 <style>
   body { background:#090616; color:#f3efff; font-family:system-ui,sans-serif; margin:0; padding:16px; }
   .wrap { max-width:680px; margin:0 auto; }
   h1 { font-size:20px; margin:0 0 12px; color:#fff; }
   .card { background:#140d2b; border:1px solid #35236b; border-radius:14px; padding:14px; margin-bottom:14px; }
+  .card-hot { border:1px solid #a855f7; background:linear-gradient(180deg,#1a1038,#120b26); }
   .status { font-size:13px; line-height:1.75; color:#d8d0ff; }
-  input, select, textarea { width:100%; box-sizing:border-box; background:#0b071d; color:#fff; border:1px solid #412d7d; border-radius:10px; padding:11px; margin:6px 0 10px; font-size:14px; }
+  label { display:block; font-size:12px; color:#c4b5fd; margin-top:6px; }
+  input, select, textarea { width:100%; box-sizing:border-box; background:#0b071d; color:#fff; border:1px solid #412d7d; border-radius:10px; padding:10px; margin:5px 0 8px; font-size:14px; }
   button { width:100%; background:linear-gradient(90deg,#7c3aed,#a855f7); color:#fff; border:none; border-radius:10px; padding:12px; font-weight:700; font-size:14px; cursor:pointer; }
+  .btn-hot { background:linear-gradient(90deg,#db2777,#9333ea); }
   .btn-sub { background:#23174a; border:1px solid #5b3fd1; margin-top:8px; padding:9px; font-size:13px; }
   .job { background:#1b1238; border:1px solid #3d2a78; border-radius:10px; padding:10px; margin-bottom:8px; font-size:13px; }
   .vid-card { background:#140d2b; border:1px solid #35236b; border-radius:12px; padding:12px; margin-bottom:14px; }
@@ -870,12 +1096,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="wrap">
-  <h1>⚡ JARVIS Pro Editor Studio v4.3</h1>
+  <h1>⚡ JARVIS Pro Editor Studio v4.4</h1>
   <div class="card status">
     Director AI: <b>__GEMINI_STATUS__</b><br>
     Studio Voice: <b>__VOICE_STATUS__</b><br>
     Footage Engine: <b>__FOOTAGE_STATUS__</b><br>
-    Editing Style: <b>14 Fast Cuts + Pop Captions + Ambient BGM ✅</b>
+    Modes: <b>Pro Fact Reels + Reference Reel Style Clone ✅</b>
     <button class="btn-sub" onclick="runDiag()">🧪 TEST AI & VOICE ENGINE</button>
     <div id="testOut"></div>
   </div>
@@ -883,11 +1109,29 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="card">
     <b>🎬 Pro Viral Reel / Link-to-Reel Banao</b>
     <input id="topic" placeholder="Topic likho (e.g. Black hole ke 3 shocking facts) YA YouTube/Insta link paste karo...">
-    <button onclick="genShort()">⚡ GENERATE PRO v4.0 REEL</button>
+    <button onclick="genShort()">⚡ GENERATE PRO REEL</button>
+  </div>
+
+  <div class="card card-hot">
+    <b>🎯 Reference Reel Style Clone (Trending Reel Copy)</b>
+    <label>1. Tumhari Apni Video (File upload ya Drive link):</label>
+    <input type="file" id="cloneMyFile" accept="video/*">
+    <input id="cloneMyUrl" placeholder="YA apni video ka Google Drive / direct link...">
+    <label>2. Trending Insta/YT Reference Reel (Downloaded MP4 best hai, ya link):</label>
+    <input type="file" id="cloneRefFile" accept="video/*">
+    <input id="cloneRefUrl" placeholder="YA Trending Insta / YouTube Reel link paste karo...">
+    <label>3. Audio Option:</label>
+    <select id="cloneAudio">
+      <option value="ref">Trending Reference Reel ka Exact Audio lagao (Best)</option>
+      <option value="mix">Meri Voice + Reference Reel Music (Mix)</option>
+      <option value="orig">Sirf Meri Original Audio rakho</option>
+    </select>
+    <input id="cloneCap" placeholder="Optional: Pop Caption / Hook line (Hinglish)...">
+    <button id="cloneBtn" class="btn-hot" onclick="startClone()">🔥 ANALYZE & CLONE TRENDING STYLE</button>
   </div>
 
   <div class="card">
-    <b>✂️ Upload & Pro Edit My Video (Up to 300MB / Drive Link)</b>
+    <b>✂️ Quick Pro Edit My Video (9:16 + Color Grade)</b>
     <input type="file" id="vidFile" accept="video/*">
     <input id="driveUrl" placeholder="YA Google Drive / Direct Video Link paste karo...">
     <select id="style">
@@ -910,6 +1154,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </div>
 
 <script>
+async function uploadChunked(file, btn, tag) {
+  const uid = tag + '_' + Date.now();
+  const chunkSize = 2 * 1024 * 1024;
+  const total = Math.ceil(file.size / chunkSize);
+  for (let i = 0; i < total; i++) {
+    btn.innerText = `Uploading ${tag} ${Math.round(((i+1)/total)*100)}%...`;
+    const fd = new FormData();
+    fd.append('upload_id', uid);
+    fd.append('chunk_index', i);
+    fd.append('file', file.slice(i*chunkSize, (i+1)*chunkSize));
+    await fetch('/api/upload_chunk', {method:'POST', body:fd});
+  }
+  return uid;
+}
+
 async function runDiag() {
   const out = document.getElementById('testOut');
   out.innerText = 'Checking Gemini AI & Studio Voice...';
@@ -933,6 +1192,28 @@ async function genShort() {
   refreshState();
 }
 
+async function startClone() {
+  const myF = document.getElementById('cloneMyFile').files[0];
+  const refF = document.getElementById('cloneRefFile').files[0];
+  const my_url = document.getElementById('cloneMyUrl').value.trim();
+  const ref_url = document.getElementById('cloneRefUrl').value.trim();
+  const audio_mode = document.getElementById('cloneAudio').value;
+  const caption = document.getElementById('cloneCap').value.trim();
+  if ((!myF && !my_url) || (!refF && !ref_url)) {
+    return alert('Apni video aur Trending Reference Reel dono select ya paste karo!');
+  }
+  const btn = document.getElementById('cloneBtn');
+  let my_upload_id = '', ref_upload_id = '';
+  if (myF) my_upload_id = await uploadChunked(myF, btn, 'my');
+  if (refF) ref_upload_id = await uploadChunked(refF, btn, 'ref');
+  btn.innerText = '🔥 ANALYZE & CLONE TRENDING STYLE';
+  await fetch('/api/start_clone', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({my_upload_id, ref_upload_id, my_url, ref_url, audio_mode, caption})
+  });
+  refreshState();
+}
+
 async function startEdit() {
   const f = document.getElementById('vidFile').files[0];
   const drive_url = document.getElementById('driveUrl').value.trim();
@@ -940,19 +1221,8 @@ async function startEdit() {
   const note = document.getElementById('note').value;
   const btn = document.getElementById('editBtn');
   let upload_id = '';
-
   if (f) {
-    upload_id = 'u_' + Date.now();
-    const chunkSize = 2 * 1024 * 1024;
-    const total = Math.ceil(f.size / chunkSize);
-    for (let i = 0; i < total; i++) {
-      btn.innerText = `Uploading ${Math.round(((i+1)/total)*100)}%...`;
-      const fd = new FormData();
-      fd.append('upload_id', upload_id);
-      fd.append('chunk_index', i);
-      fd.append('file', f.slice(i*chunkSize, (i+1)*chunkSize));
-      await fetch('/api/upload_chunk', {method:'POST', body:fd});
-    }
+    upload_id = await uploadChunked(f, btn, 'ed');
     btn.innerText = '🚀 START PRO AI EDITING';
   }
   await fetch('/api/start_edit', {
@@ -990,5 +1260,3 @@ setInterval(refreshState, 4000);
 </body>
 </html>
 """
-
-from gemini_helper import call_gemini

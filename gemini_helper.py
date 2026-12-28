@@ -1,3 +1,4 @@
+import base64
 import os
 import re
 import time
@@ -59,14 +60,14 @@ def _discover_live_models(api_key: str) -> List[str]:
     return _CACHE_MODELS
 
 
-def call_gemini(prompt: str, expect_json: bool = False) -> Tuple[str, str]:
+def _post_gemini(parts: List[Dict[str, Any]], expect_json: bool = False) -> Tuple[str, str]:
     global _WORKING_TARGET
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return "", "GEMINI_API_KEY empty hai"
 
     payload: Dict[str, Any] = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {"temperature": 0.7},
     }
     if expect_json:
@@ -89,15 +90,15 @@ def call_gemini(prompt: str, expect_json: bool = False) -> Tuple[str, str]:
             continue
         seen.add(tag)
         try:
-            r = requests.post(url, headers={"Content-Type": "application/json"}, json=payload, timeout=12)
+            r = requests.post(url, headers={"Content-Type": "application/json"}, json=payload, timeout=18)
             if r.status_code == 400 and expect_json and "responseMimeType" in r.text:
                 p2 = {"contents": payload["contents"], "generationConfig": {"temperature": 0.7}}
-                r = requests.post(url, headers={"Content-Type": "application/json"}, json=p2, timeout=12)
+                r = requests.post(url, headers={"Content-Type": "application/json"}, json=p2, timeout=18)
             if r.status_code == 200:
                 cands = r.json().get("candidates", [])
                 if cands:
-                    parts = cands[0].get("content", {}).get("parts", [])
-                    txt = "".join(p.get("text", "") for p in parts).strip()
+                    out_parts = cands[0].get("content", {}).get("parts", [])
+                    txt = "".join(p.get("text", "") for p in out_parts).strip()
                     if txt:
                         _WORKING_TARGET = (url, tag)
                         return txt, ""
@@ -111,3 +112,20 @@ def call_gemini(prompt: str, expect_json: bool = False) -> Tuple[str, str]:
             errs.append(f"{tag}: {str(e)[:50]}")
 
     return "", " | ".join(errs[:2]) or "Gemini connect failed"
+
+
+def call_gemini(prompt: str, expect_json: bool = False) -> Tuple[str, str]:
+    return _post_gemini([{"text": prompt}], expect_json=expect_json)
+
+
+def call_gemini_vision(prompt: str, image_paths: List[str], expect_json: bool = False) -> Tuple[str, str]:
+    parts: List[Dict[str, Any]] = [{"text": prompt}]
+    for p in image_paths:
+        if p and os.path.exists(p):
+            try:
+                with open(p, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode("utf-8")
+                parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
+            except Exception:
+                pass
+    return _post_gemini(parts, expect_json=expect_json)
