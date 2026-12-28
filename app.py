@@ -3,24 +3,26 @@ import re
 import json
 import time
 import uuid
-import glob
 import shutil
 import asyncio
 import tempfile
 import threading
 import subprocess
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Tuple
 import requests
 import edge_tts
 from fastapi import FastAPI, Request, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 
-app = FastAPI(title="JARVIS Cloud Bridge v3.0")
+app = FastAPI(title="JARVIS Pro Studio v4.0")
 
 SECRET_TOKEN = os.environ.get("JARVIS_TOKEN", "yogesh123").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "59427099-69883285e79528fdef576fce5").strip()
+PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "").strip()
+ELEVENLABS_API_KEY = os.environ.get("ELEVENLABS_API_KEY", "").strip()
+ELEVENLABS_VOICE_ID = os.environ.get("ELEVENLABS_VOICE_ID", "pNInz6obpgDQGcFmaJgB").strip()
 
 BASE_DIR = Path("studio_data")
 VIDEOS_DIR = BASE_DIR / "videos"
@@ -29,9 +31,10 @@ VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 JOBS: Dict[str, Dict[str, Any]] = {}
+LAST_GEMINI_ERROR = ""
 
 
-def cleanup_old_videos(keep: int = 12):
+def cleanup_old_videos(keep: int = 10):
     files = sorted(VIDEOS_DIR.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
     for old in files[keep:]:
         try:
@@ -40,25 +43,45 @@ def cleanup_old_videos(keep: int = 12):
             pass
 
 
-def call_gemini(prompt: str, expect_json: bool = False) -> str:
+def call_gemini(prompt: str, expect_json: bool = False) -> Tuple[str, str]:
+    global LAST_GEMINI_ERROR
     if not GEMINI_API_KEY:
-        return ""
-    models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
-    headers = {
-        "Content-Type": "application/json",
-        "x-goog-api-key": GEMINI_API_KEY,
-    }
+        LAST_GEMINI_ERROR = "GEMINI_API_KEY env var empty hai"
+        return "", LAST_GEMINI_ERROR
+
+    models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
     payload: Dict[str, Any] = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.75},
+        "generationConfig": {"temperature": 0.7},
     }
     if expect_json:
         payload["generationConfig"]["responseMimeType"] = "application/json"
 
-    for model in models:
-        url = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={GEMINI_API_KEY}" if GEMINI_API_KEY.startswith("AQ.") else f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    is_aq = GEMINI_API_KEY.startswith("AQ.")
+    endpoints = []
+    for m in models:
+        if is_aq:
+            endpoints.append((
+                f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent?key={GEMINI_API_KEY}",
+                {"Content-Type": "application/json"},
+                f"vertex/{m}",
+            ))
+            endpoints.append((
+                f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}",
+                {"Content-Type": "application/json"},
+                f"gla/{m}",
+            ))
+        else:
+            endpoints.append((
+                f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}",
+                {"Content-Type": "application/json"},
+                f"gla/{m}",
+            ))
+
+    last_err = "Unknown Gemini error"
+    for url, headers, tag in endpoints:
         try:
-            r = requests.post(url, headers=headers, json=payload, timeout=30)
+            r = requests.post(url, headers=headers, json=payload, timeout=35)
             if r.status_code == 200:
                 data = r.json()
                 cands = data.get("candidates", [])
@@ -66,15 +89,21 @@ def call_gemini(prompt: str, expect_json: bool = False) -> str:
                     parts = cands[0].get("content", {}).get("parts", [])
                     txt = "".join(p.get("text", "") for p in parts).strip()
                     if txt:
-                        return txt
-        except Exception:
-            continue
-    return ""
+                        LAST_GEMINI_ERROR = ""
+                        return txt, ""
+                last_err = f"{tag}: empty response"
+            else:
+                snippet = r.text[:140].replace("\n", " ")
+                last_err = f"{tag} HTTP {r.status_code}: {snippet}"
+        except Exception as e:
+            last_err = f"{tag} exc: {str(e)[:90]}"
+
+    LAST_GEMINI_ERROR = last_err
+    return "", last_err
 
 
 def clean_topic(raw: str) -> str:
-    t = raw.strip()
-    t = re.sub(r"https?://\S+", "", t)
+    t = re.sub(r"https?://\S+", "", raw.strip())
     remove_words = [
         r"\bjarvis\b", r"\bshort\b", r"\bshorts\b", r"\bvideo\b", r"\breel\b", r"\breels\b",
         r"\bbanao\b", r"\bbana\b", r"\bke\s+do\b", r"\bdo\b", r"\bmujhe\b", r"\bmuje\b",
@@ -85,76 +114,70 @@ def clean_topic(raw: str) -> str:
     for w in remove_words:
         cleaned = re.sub(w, " ", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.-?!")
-    return cleaned if len(cleaned) >= 3 else t
+    return cleaned if len(cleaned) >= 3 else raw.strip()
 
 
-def get_scenes_for_topic(topic: str) -> List[Dict[str, str]]:
+def get_pro_script(topic: str) -> Tuple[Dict[str, Any], str]:
     prompt = f"""
-Tum ek viral Indian YouTube Shorts / Instagram Reels scriptwriter ho.
-Topic: "{topic}"
+Tum India ke top viral documentary Shorts / Reels director ho (Dhruv Rathee / FactTechz style).
+User Topic: "{topic}"
 
-Is topic par EXACT 6 scenes ki high-retention 35-second script banao.
-Har scene mein 3 fields honi chahiye:
-1. "voice_hi": Energetic Hindi narration Devanagari script mein (12 se 16 shabd, natural bolne jaisa, koi emoji ya asterisk nahi).
-2. "caption_hinglish": Wahi exact line Hinglish (English alphabet) mein, short & punchy viral captions ke liye (koi emoji nahi).
-3. "keyword": Pixabay HD stock video ke liye 1-2 simple English words (jaise "galaxy space", "human brain", "earth orbit", "science lab").
+STRICT RULES:
+1. Sirf ASLI, VERIFIED, SPECIFIC, SHOCKING FACTS do jo 100% "{topic}" ke baare mein hon — real numbers, scientific naam, ya mind-blowing comparisons ke saath.
+2. Koi generic bakwas ya filler line mat likhna (jaise "99 percent log nahi jaante" ya "vaigyanikon ne research ki" bina asli fact ke — STRICTLY FORBIDDEN).
+3. EXACT 7 scenes banao (total ~35-42 second reel):
+   - Scene 1: Ultra-strong 1-line Hook directly about "{topic}".
+   - Scene 2 to 6: Har scene mein ek alag, solid, concrete fact about "{topic}" with exact detail/number.
+   - Scene 7: Punchy ending twist + short subscribe CTA.
+4. Har scene mein ye 3 exact fields hon:
+   - "voice_hi": Conversational, dramatic Hindi narration Devanagari script mein (11 se 15 shabd, bolne mein natural aur smooth, koi emoji/asterisk/bracket nahi).
+   - "caption_hinglish": WAHI exact line Hinglish (sirf English A-Z letters aur numbers) mein, word-for-word match karti hui, koi emoji nahi.
+   - "visuals": 2 alag specific English stock video search keywords ki list (2-3 words each), jo us scene ke visual se 100% match karein (jaise ["human brain neuron glow", "mri scan medical"]).
 
-Scene 1 mein strong hook ho, Scene 2-5 mein shocking real facts ho, aur Scene 6 mein subscribe/follow call-to-action ho.
-Sirf valid JSON array return karo, koi extra text nahi.
+Sirf valid JSON object return karo is exact format mein:
+{{
+  "badge": "SHORT 2-3 WORD UPPERCASE TOPIC TITLE",
+  "scenes": [
+    {{
+      "voice_hi": "...",
+      "caption_hinglish": "...",
+      "visuals": ["query 1", "query 2"]
+    }}
+  ]
+}}
 """
-    raw = call_gemini(prompt, expect_json=True)
-    if raw:
-        try:
-            m = re.search(r"\[.*\]", raw, flags=re.DOTALL)
-            arr = json.loads(m.group(0) if m else raw)
-            valid = []
-            for item in arr:
-                vh = str(item.get("voice_hi", "")).strip()
-                ch = str(item.get("caption_hinglish", "")).strip()
-                kw = str(item.get("keyword", topic)).strip()
-                if vh and ch:
-                    valid.append({"voice_hi": vh, "caption_hinglish": ch, "keyword": kw})
-            if len(valid) >= 4:
-                return valid[:6]
-        except Exception:
-            pass
+    raw, err = call_gemini(prompt, expect_json=True)
+    if not raw:
+        return {}, f"Gemini AI connect nahi hua ({err}). Render par GEMINI_API_KEY check karo."
 
-    safe_t = topic.strip() or "Science Facts"
-    return [
-        {
-            "voice_hi": f"Kya aapko pata hai {safe_t} ke baare mein aisi baatein jo aapka dimaag hila dengi?",
-            "caption_hinglish": f"Kya aapko pata hai {safe_t} ke shocking secrets?",
-            "keyword": "mystery universe",
-        },
-        {
-            "voice_hi": f"Sabse pehla sach ye hai ki {safe_t} jitna simple dikhta hai andar se utna hi amazing hai.",
-            "caption_hinglish": f"Fact 1: {safe_t} andar se bohot hi amazing hai",
-            "keyword": "science technology",
-        },
-        {
-            "voice_hi": f"Vaigyanikon ne jab {safe_t} par gehri research ki toh sabke hosh ud gaye.",
-            "caption_hinglish": f"Fact 2: Scientists ki research ne sabke hosh uda diye",
-            "keyword": "laboratory research",
-        },
-        {
-            "voice_hi": f"Har roz hum isse jude rehte hain par 99 percent log iska asli raaz nahi jaante.",
-            "caption_hinglish": "Fact 3: 99 percent log iska asli raaz nahi jaante",
-            "keyword": "nature earth",
-        },
-        {
-            "voice_hi": f"Aane wale samay mein {safe_t} hamari zindagi aur bhavishya dono ko poori tarah badal dega.",
-            "caption_hinglish": f"Future mein {safe_t} sab kuch badal kar rakh dega",
-            "keyword": "future city",
-        },
-        {
-            "voice_hi": "Agar ye jaankari pasand aayi toh video ko like karo aur aise hi facts ke liye subscribe karo!",
-            "caption_hinglish": "Pasand aaya toh LIKE aur SUBSCRIBE zaroor karo!",
-            "keyword": "stars night",
-        },
-    ]
+    try:
+        cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
+        m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        obj = json.loads(m.group(0) if m else cleaned)
+        scenes = obj.get("scenes", [])
+        valid = []
+        for s in scenes:
+            vh = str(s.get("voice_hi", "")).strip()
+            ch = str(s.get("caption_hinglish", "")).strip()
+            vis = s.get("visuals", [])
+            if isinstance(vis, str):
+                vis = [vis]
+            vis = [str(v).strip() for v in vis if str(v).strip()]
+            if not vis:
+                vis = [topic, "cinematic science"]
+            if len(vis) == 1:
+                vis.append(vis[0])
+            if vh and ch:
+                valid.append({"voice_hi": vh, "caption_hinglish": ch, "visuals": vis[:2]})
+        if len(valid) < 4:
+            return {}, "Gemini ne incomplete script bheji, dubara try karo."
+        badge = re.sub(r"[^A-Za-z0-9\s-]", "", str(obj.get("badge", topic))).upper().strip()[:28] or "SHOCKING FACTS"
+        return {"badge": badge, "scenes": valid[:7]}, ""
+    except Exception as e:
+        return {}, f"Script JSON parse error: {str(e)[:80]}"
 
 
-def get_duration(path: str, default: float = 5.0) -> float:
+def get_duration(path: str, default: float = 4.5) -> float:
     try:
         out = subprocess.check_output(
             [
@@ -164,81 +187,167 @@ def get_duration(path: str, default: float = 5.0) -> float:
             stderr=subprocess.DEVNULL,
         ).decode().strip()
         val = float(out)
-        return val if val > 0.6 else default
+        return val if val > 0.5 else default
     except Exception:
         return default
 
 
-def generate_tts(text: str, out_mp3: str) -> bool:
-    clean_txt = re.sub(r"[*_#`~]+", "", text).strip()
-    if not clean_txt:
-        return False
-    # Primary: Microsoft Edge Neural Hindi Voice
-    try:
-        async def _run():
-            comm = edge_tts.Communicate(clean_txt, voice="hi-IN-MadhurNeural", rate="+7%")
-            await comm.save(out_mp3)
+def master_voice_audio(in_mp3: str, out_wav: str) -> str:
+    cmd = [
+        "ffmpeg", "-y", "-i", in_mp3,
+        "-af", "highpass=f=75,acompressor=threshold=-16dB:ratio=3:attack=5:release=60,loudnorm=I=-14:TP=-1.5:LRA=11",
+        "-ar", "44100", "-ac", "2", "-c:a", "aac", "-b:a", "160k",
+        out_wav,
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if res.returncode == 0 and os.path.exists(out_wav) and os.path.getsize(out_wav) > 1500:
+        return out_wav
+    return in_mp3
 
-        asyncio.run(_run())
-        if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 1500:
-            return True
+
+def generate_pro_voice(text: str, out_raw: str) -> Tuple[bool, str]:
+    clean_txt = re.sub(r"[*_#`~\[\](){}]", "", text).strip()
+    if not clean_txt:
+        return False, "Empty voice text"
+
+    err_log = []
+
+    # 1. ElevenLabs Studio Human Voice (Best Quality)
+    if ELEVENLABS_API_KEY:
+        try:
+            r = requests.post(
+                f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}",
+                headers={
+                    "xi-api-key": ELEVENLABS_API_KEY,
+                    "Content-Type": "application/json",
+                    "Accept": "audio/mpeg",
+                },
+                json={
+                    "text": clean_txt,
+                    "model_id": "eleven_multilingual_v2",
+                    "voice_settings": {
+                        "stability": 0.45,
+                        "similarity_boost": 0.78,
+                        "style": 0.35,
+                        "use_speaker_boost": True,
+                    },
+                },
+                timeout=30,
+            )
+            if r.status_code == 200 and len(r.content) > 2000:
+                with open(out_raw, "wb") as f:
+                    f.write(r.content)
+                return True, "ElevenLabs Studio"
+            err_log.append(f"ElevenLabs HTTP {r.status_code}")
+        except Exception as e:
+            err_log.append(f"ElevenLabs err: {str(e)[:50]}")
+
+    # 2. Microsoft Edge Neural Hindi Voice (Free High-Quality Narrator)
+    for voice_name, pitch in [("hi-IN-MadhurNeural", "-2Hz"), ("hi-IN-SwaraNeural", "+0Hz")]:
+        try:
+            async def _run():
+                comm = edge_tts.Communicate(clean_txt, voice=voice_name, rate="+6%", pitch=pitch)
+                await comm.save(out_raw)
+
+            asyncio.run(_run())
+            if os.path.exists(out_raw) and os.path.getsize(out_raw) > 1500:
+                return True, f"Edge Neural ({voice_name})"
+        except Exception as e:
+            err_log.append(f"{voice_name}: {str(e)[:60]}")
+
+    return False, " | ".join(err_log) or "Voice engine failed"
+
+
+def download_pexels_clip(query: str, out_path: str, used_ids: set) -> bool:
+    if not PEXELS_API_KEY:
+        return False
+    try:
+        r = requests.get(
+            "https://api.pexels.com/videos/search",
+            headers={"Authorization": PEXELS_API_KEY},
+            params={"query": query, "orientation": "portrait", "per_page": 10},
+            timeout=15,
+        )
+        if r.status_code != 200:
+            return False
+        for vid in r.json().get("videos", []):
+            vid_key = f"pxl_{vid.get('id')}"
+            if vid_key in used_ids:
+                continue
+            files = vid.get("video_files", [])
+            # Prefer portrait HD 720-1080p
+            files = sorted(
+                [f for f in files if f.get("file_type") == "video/mp4" and f.get("link")],
+                key=lambda f: abs((f.get("width") or 720) - 720),
+            )
+            if not files:
+                continue
+            url = files[0]["link"]
+            vr = requests.get(url, stream=True, timeout=25)
+            if vr.status_code == 200:
+                with open(out_path, "wb") as f:
+                    for ch in vr.iter_content(65536):
+                        f.write(ch)
+                if os.path.getsize(out_path) > 35000:
+                    used_ids.add(vid_key)
+                    return True
     except Exception:
         pass
-
-    # Fallback: Google Translate TTS (so voice is NEVER missing)
-    try:
-        chunks = [clean_txt[i:i + 170] for i in range(0, len(clean_txt), 170)]
-        with open(out_mp3, "wb") as f:
-            for ch in chunks:
-                r = requests.get(
-                    "https://translate.google.com/translate_tts",
-                    params={"ie": "UTF-8", "q": ch, "tl": "hi", "client": "tw-ob"},
-                    headers={"User-Agent": "Mozilla/5.0"},
-                    timeout=15,
-                )
-                if r.status_code == 200 and len(r.content) > 500:
-                    f.write(r.content)
-        return os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 1000
-    except Exception:
-        return False
+    return False
 
 
-def download_pixabay_clip(keyword: str, out_path: str, used_ids: set) -> bool:
+def download_pixabay_clip(query: str, out_path: str, used_ids: set) -> bool:
     if not PIXABAY_API_KEY:
         return False
-    queries = [keyword, keyword.split()[0] if keyword.split() else "abstract", "space galaxy", "nature abstract"]
-    for q in queries:
+    words = query.split()
+    attempts = [query]
+    if len(words) > 2:
+        attempts.append(" ".join(words[:2]))
+    if len(words) >= 1:
+        attempts.append(words[0])
+
+    for q in attempts:
         try:
             r = requests.get(
                 "https://pixabay.com/api/videos/",
-                params={"key": PIXABAY_API_KEY, "q": q, "per_page": 10, "safesearch": "true"},
+                params={"key": PIXABAY_API_KEY, "q": q, "per_page": 12, "safesearch": "true"},
                 timeout=15,
             )
             if r.status_code != 200:
                 continue
-            hits = r.json().get("hits", [])
-            for hit in hits:
-                vid_id = hit.get("id")
-                if vid_id in used_ids and len(hits) > 1:
+            for hit in r.json().get("hits", []):
+                vid_key = f"pxb_{hit.get('id')}"
+                if vid_key in used_ids:
                     continue
                 vids = hit.get("videos", {})
                 url = (
                     vids.get("medium", {}).get("url")
-                    or vids.get("small", {}).get("url")
                     or vids.get("large", {}).get("url")
+                    or vids.get("small", {}).get("url")
                 )
                 if not url:
                     continue
                 vr = requests.get(url, stream=True, timeout=25)
                 if vr.status_code == 200:
                     with open(out_path, "wb") as f:
-                        for chunk in vr.iter_content(65536):
-                            f.write(chunk)
-                    if os.path.getsize(out_path) > 30000:
-                        used_ids.add(vid_id)
+                        for ch in vr.iter_content(65536):
+                            f.write(ch)
+                    if os.path.getsize(out_path) > 35000:
+                        used_ids.add(vid_key)
                         return True
         except Exception:
             continue
+    return False
+
+
+def fetch_hd_clip(query: str, out_path: str, used_ids: set) -> bool:
+    if download_pexels_clip(query, out_path, used_ids):
+        return True
+    if download_pixabay_clip(query, out_path, used_ids):
+        return True
+    for fb in ["cinematic space", "technology abstract", "nature earth"]:
+        if download_pexels_clip(fb, out_path, used_ids) or download_pixabay_clip(fb, out_path, used_ids):
+            return True
     return False
 
 
@@ -251,15 +360,21 @@ def fmt_ass_time(sec: float) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
-def build_synced_ass(caption_text: str, duration: float, ass_path: str):
+def build_hormozi_ass(caption_text: str, duration: float, ass_path: str, top_badge: str = ""):
     clean = re.sub(r"[^A-Za-z0-9\s!?.,'-]", "", caption_text).upper().strip()
     words = clean.split()
     if not words:
-        words = ["AMAZING", "FACTS"]
+        words = ["WATCH", "THIS"]
 
-    # Group into 3-word punchy Reels chunks
-    chunks = [" ".join(words[i:i + 3]) for i in range(0, len(words), 3)]
-    step = duration / max(len(chunks), 1)
+    # Proportional timing per word (based on word length + speech weight)
+    weights = [max(len(w), 2) + 1.5 for w in words]
+    total_w = sum(weights)
+    times = []
+    cur = 0.0
+    for wt in weights:
+        w_dur = (wt / total_w) * duration
+        times.append((cur, cur + w_dur))
+        cur += w_dur
 
     header = """[Script Info]
 ScriptType: v4.00+
@@ -269,123 +384,221 @@ WrapStyle: 2
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Viral,DejaVu Sans,54,&H0000FFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,5,2,2,45,45,210,1
+Style: PopCap,DejaVu Sans,58,&H00FFFFFF,&H0000EAFF,&H00000000,&H90000000,-1,0,0,0,100,100,1,0,1,6,3,2,40,40,280,1
+Style: Badge,DejaVu Sans,34,&H0000EAFF,&H00FFFFFF,&H00000000,&HB0000000,-1,0,0,0,100,100,2,0,3,10,0,8,40,40,105,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lines = [header]
-    for idx, ch in enumerate(chunks):
-        t0 = fmt_ass_time(idx * step)
-        t1 = fmt_ass_time((idx + 1) * step)
-        safe_ch = ch.replace("{", "").replace("}", "").replace("\n", " ")
-        lines.append(f"Dialogue: 0,{t0},{t1},Viral,,0,0,0,,{safe_ch}\n")
+
+    if top_badge:
+        safe_b = top_badge.replace("{", "").replace("}", "")
+        lines.append(f"Dialogue: 1,0:00:00.00,{fmt_ass_time(duration)},Badge,,0,0,0,,{safe_b}\n")
+
+    # Group into 3-word lines, highlight EACH active word in electric yellow with pop scale
+    group_size = 3
+    for g_start in range(0, len(words), group_size):
+        g_words = words[g_start:g_start + group_size]
+        g_times = times[g_start:g_start + group_size]
+        for active_idx in range(len(g_words)):
+            t0, t1 = g_times[active_idx]
+            rendered = []
+            for j, w in enumerate(g_words):
+                sw = w.replace("{", "").replace("}", "")
+                if j == active_idx:
+                    rendered.append(r"{\c&H00E5FF&\t(0,75,\fscx110\fscy110)\t(75,160,\fscx100\fscy100)}" + sw + r"{\c&HFFFFFF&}")
+                else:
+                    rendered.append(r"{\c&HFFFFFF&}" + sw)
+            lines.append(f"Dialogue: 0,{fmt_ass_time(t0)},{fmt_ass_time(t1)},PopCap,,0,0,0,,{' '.join(rendered)}\n")
 
     with open(ass_path, "w", encoding="utf-8") as f:
         f.writelines(lines)
 
 
-def render_single_scene(clip_path: str, mp3_path: str, caption: str, out_mp4: str, work_dir: str) -> bool:
-    dur = get_duration(mp3_path, 5.0)
-    ass_file = os.path.join(work_dir, "sub.ass")
-    build_synced_ass(caption, dur, ass_file)
-
+def render_fast_shot(clip_path: str, dur: float, out_mp4: str, shot_idx: int) -> bool:
     if clip_path and os.path.exists(clip_path):
-        inputs = ["-stream_loop", "-1", "-i", clip_path, "-i", mp3_path]
+        inputs = ["-stream_loop", "-1", "-i", clip_path]
     else:
-        inputs = ["-f", "lavfi", "-i", f"color=c=#130a2a:s=720x1280:d={dur:.2f}", "-i", mp3_path]
+        inputs = ["-f", "lavfi", "-i", f"color=c=#110924:s=800x1422:d={dur:.2f}"]
 
-    vf_ass = "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=30,eq=contrast=1.06:saturation=1.20,ass=sub.ass"
+    # Smooth dynamic drift alternating direction per cut (fast & memory-safe on Render)
+    if shot_idx % 2 == 0:
+        crop_expr = "crop=720:1280:'max(0,min(iw-720,(iw-720)/2+30*sin(t*0.9)))':'max(0,min(ih-1280,(ih-1280)/2-22*cos(t*0.7)))'"
+    else:
+        crop_expr = "crop=720:1280:'max(0,min(iw-720,(iw-720)/2-30*sin(t*0.9)))':'max(0,min(ih-1280,(ih-1280)/2+22*cos(t*0.7)))'"
+
+    vf = (
+        f"scale=800:1422:force_original_aspect_ratio=increase,crop=800:1422,"
+        f"{crop_expr},fps=30,eq=contrast=1.10:saturation=1.24:brightness=-0.03,vignette=PI/5"
+    )
     cmd = [
-        "ffmpeg", "-y", *inputs,
+        "ffmpeg", "-y", "-threads", "2", *inputs,
         "-t", f"{dur:.2f}",
-        "-vf", vf_ass,
-        "-map", "0:v:0", "-map", "1:a:0",
+        "-vf", vf,
+        "-an",
         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
         out_mp4,
     ]
-    res = subprocess.run(cmd, cwd=work_dir, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    if res.returncode == 0 and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 5000:
-        return True
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return res.returncode == 0 and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 3000
 
-    # Fallback without ASS if libass unavailable
-    safe_txt = re.sub(r"[^A-Za-z0-9\s!?.,-]", "", caption).upper()[:42]
-    vf_dt = f"scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=30,drawtext=text='{safe_txt}':fontcolor=yellow:fontsize=42:borderw=4:bordercolor=black:x=(w-text_w)/2:y=h-240"
-    cmd_fb = [
-        "ffmpeg", "-y", *inputs,
+
+def render_pro_scene(clip1: str, clip2: str, audio_path: str, caption: str, badge: str, out_mp4: str, work_dir: str, scene_idx: int) -> bool:
+    dur = get_duration(audio_path, 4.5)
+    half1 = dur * 0.52
+    half2 = max(0.6, dur - half1)
+
+    s1 = os.path.join(work_dir, f"s_{scene_idx}_a.mp4")
+    s2 = os.path.join(work_dir, f"s_{scene_idx}_b.mp4")
+    ok1 = render_fast_shot(clip1, half1, s1, scene_idx * 2)
+    ok2 = render_fast_shot(clip2 if clip2 else clip1, half2, s2, scene_idx * 2 + 1)
+
+    if not ok1 and not ok2:
+        return False
+
+    shots_txt = os.path.join(work_dir, f"shots_{scene_idx}.txt")
+    with open(shots_txt, "w", encoding="utf-8") as f:
+        if ok1:
+            f.write(f"file '{s1}'\n")
+        if ok2:
+            f.write(f"file '{s2}'\n")
+
+    vis_merged = os.path.join(work_dir, f"vis_{scene_idx}.mp4")
+    subprocess.run(
+        ["ffmpeg", "-y", "-threads", "2", "-f", "concat", "-safe", "0", "-i", shots_txt, "-c", "copy", vis_merged],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    ass_name = f"cap_{scene_idx}.ass"
+    ass_path = os.path.join(work_dir, ass_name)
+    build_hormozi_ass(caption, dur, ass_path, top_badge=badge if scene_idx == 0 else "")
+
+    cmd = [
+        "ffmpeg", "-y", "-threads", "2",
+        "-i", vis_merged, "-i", audio_path,
         "-t", f"{dur:.2f}",
-        "-vf", vf_dt,
+        "-vf", f"ass={ass_name}",
         "-map", "0:v:0", "-map", "1:a:0",
         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+        "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
         out_mp4,
     ]
-    res2 = subprocess.run(cmd_fb, cwd=work_dir, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    return res2.returncode == 0 and os.path.exists(out_mp4)
+    res = subprocess.run(cmd, cwd=work_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    for tmp in (s1, s2, vis_merged, clip1, clip2):
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+
+    return res.returncode == 0 and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 5000
+
+
+def mix_ambient_bgm(in_video: str, out_video: str) -> bool:
+    dur = get_duration(in_video, 35.0)
+    fade_out_st = max(0.5, dur - 1.5)
+    bgm_expr = (
+        "0.22*sin(2*PI*55*t)"
+        "+0.15*sin(2*PI*82.41*t)"
+        "+0.12*sin(2*PI*110*t)*(0.7+0.3*sin(2*PI*0.35*t))"
+        "+0.08*sin(2*PI*164.81*t)*(0.6+0.4*sin(2*PI*0.22*t))"
+    )
+    cmd = [
+        "ffmpeg", "-y", "-threads", "2",
+        "-i", in_video,
+        "-f", "lavfi", "-t", f"{dur:.2f}", "-i", f"aevalsrc={bgm_expr}:s=44100",
+        "-filter_complex",
+        f"[1:a]lowpass=f=260,volume=0.14,afade=t=in:st=0:d=1.2,afade=t=out:st={fade_out_st:.2f}:d=1.4[bgm];"
+        f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]",
+        "-map", "0:v:0", "-map", "[aout]",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
+        out_video,
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return res.returncode == 0 and os.path.exists(out_video) and os.path.getsize(out_video) > 20000
 
 
 def run_viral_shorts_job(job_id: str, topic: str):
-    work_dir = tempfile.mkdtemp(prefix="jarvis_short_")
+    work_dir = tempfile.mkdtemp(prefix="jarvis_v4_")
     try:
-        JOBS[job_id]["status"] = "Writing 6-scene Hindi script..."
-        scenes = get_scenes_for_topic(topic)
+        JOBS[job_id]["status"] = "Director AI real verified facts likh raha hai..."
+        script_data, err = get_pro_script(topic)
+        if err:
+            JOBS[job_id]["status"] = f"❌ {err}"
+            JOBS[job_id]["done"] = True
+            return
+
+        badge = script_data["badge"]
+        scenes = script_data["scenes"]
         used_ids = set()
         scene_mp4s = []
+        voice_engine_used = ""
 
         for idx, sc in enumerate(scenes):
-            JOBS[job_id]["status"] = f"Scene {idx + 1}/{len(scenes)}: Voice + HD Clip + Synced Captions..."
-            mp3_path = os.path.join(work_dir, f"voice_{idx}.mp3")
-            clip_path = os.path.join(work_dir, f"clip_{idx}.mp4")
+            JOBS[job_id]["status"] = f"Scene {idx + 1}/{len(scenes)}: Studio Voice + 2 Fast HD Cuts + Pop Captions..."
+            raw_mp3 = os.path.join(work_dir, f"vraw_{idx}.mp3")
+            mas_m4a = os.path.join(work_dir, f"vmas_{idx}.m4a")
+            c1 = os.path.join(work_dir, f"c1_{idx}.mp4")
+            c2 = os.path.join(work_dir, f"c2_{idx}.mp4")
             scene_out = os.path.join(work_dir, f"scene_{idx}.mp4")
 
-            ok_tts = generate_tts(sc["voice_hi"], mp3_path)
+            ok_tts, v_info = generate_pro_voice(sc["voice_hi"], raw_mp3)
             if not ok_tts:
-                continue
+                JOBS[job_id]["status"] = f"❌ Voice fail hui ({v_info}). ElevenLabs key add karo ya retry karo."
+                JOBS[job_id]["done"] = True
+                return
+            voice_engine_used = v_info
+            audio_ready = master_voice_audio(raw_mp3, mas_m4a)
 
-            ok_clip = download_pixabay_clip(sc["keyword"], clip_path, used_ids)
-            ok_render = render_single_scene(
-                clip_path if ok_clip else "",
-                mp3_path,
+            ok_c1 = fetch_hd_clip(sc["visuals"][0], c1, used_ids)
+            ok_c2 = fetch_hd_clip(sc["visuals"][1], c2, used_ids)
+
+            ok_render = render_pro_scene(
+                c1 if ok_c1 else "",
+                c2 if ok_c2 else "",
+                audio_ready,
                 sc["caption_hinglish"],
+                badge,
                 scene_out,
                 work_dir,
+                idx,
             )
             if ok_render:
                 scene_mp4s.append(scene_out)
 
         if not scene_mp4s:
-            JOBS[job_id]["status"] = "Failed: Could not render scenes"
+            JOBS[job_id]["status"] = "❌ Render error: Koi scene compile nahi hua."
             JOBS[job_id]["done"] = True
             return
 
-        JOBS[job_id]["status"] = "Merging final HD Reel..."
+        JOBS[job_id]["status"] = "Final Pro Cut + Cinematic Ambient BGM mix ho raha hai..."
         concat_txt = os.path.join(work_dir, "concat.txt")
         with open(concat_txt, "w", encoding="utf-8") as f:
             for sp in scene_mp4s:
                 f.write(f"file '{sp}'\n")
 
-        filename = f"viral_{int(time.time())}.mp4"
-        final_path = str(VIDEOS_DIR / filename)
-        res = subprocess.run(
-            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_txt, "-c", "copy", final_path],
+        merged_raw = os.path.join(work_dir, "merged.mp4")
+        subprocess.run(
+            ["ffmpeg", "-y", "-threads", "2", "-f", "concat", "-safe", "0", "-i", concat_txt, "-c", "copy", merged_raw],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
-        if res.returncode != 0:
-            subprocess.run(
-                ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_txt, "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", final_path],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
+
+        filename = f"pro_reel_{int(time.time())}.mp4"
+        final_path = str(VIDEOS_DIR / filename)
+        if not mix_ambient_bgm(merged_raw, final_path):
+            shutil.copyfile(merged_raw, final_path)
 
         dur_total = get_duration(final_path, 0.0)
         cleanup_old_videos()
-        JOBS[job_id]["status"] = f"Done! ({int(dur_total)}s Synced HD)"
+        JOBS[job_id]["status"] = f"✅ Ready! ({int(dur_total)}s | {voice_engine_used} | {len(scene_mp4s)*2} Fast Cuts)"
         JOBS[job_id]["video"] = filename
         JOBS[job_id]["done"] = True
     except Exception as e:
-        JOBS[job_id]["status"] = f"Error: {str(e)[:80]}"
+        JOBS[job_id]["status"] = f"❌ Error: {str(e)[:90]}"
         JOBS[job_id]["done"] = True
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
@@ -393,7 +606,7 @@ def run_viral_shorts_job(job_id: str, topic: str):
 
 def run_link_to_reel_job(job_id: str, url: str):
     try:
-        JOBS[job_id]["status"] = "Reading Reel/Video link info..."
+        JOBS[job_id]["status"] = "Link analyze ho raha hai..."
         title = ""
         try:
             out = subprocess.check_output(
@@ -402,15 +615,15 @@ def run_link_to_reel_job(job_id: str, url: str):
                 timeout=25,
             ).decode()
             info = json.loads(out.splitlines()[0])
-            title = info.get("title") or info.get("description", "")[:80]
+            title = info.get("title") or info.get("description", "")[:90]
         except Exception:
             title = ""
 
-        topic = title.strip() if title.strip() else f"Trending viral topic inspired by {url}"
-        JOBS[job_id]["topic"] = f"Clone: {topic[:40]}"
+        topic = title.strip() if title.strip() else f"Viral topic from {url}"
+        JOBS[job_id]["topic"] = f"Link-to-Reel: {topic[:40]}"
         run_viral_shorts_job(job_id, topic)
     except Exception as e:
-        JOBS[job_id]["status"] = f"Link error: {str(e)[:70]}"
+        JOBS[job_id]["status"] = f"❌ Link error: {str(e)[:75]}"
         JOBS[job_id]["done"] = True
 
 
@@ -419,7 +632,7 @@ def run_edit_video_job(job_id: str, input_path: str, drive_url: str, style: str,
     try:
         src = input_path
         if not src and drive_url:
-            JOBS[job_id]["status"] = "Downloading video from link..."
+            JOBS[job_id]["status"] = "Video link se download ho raha hai..."
             dl_url = drive_url.strip()
             m = re.search(r"/file/d/([a-zA-Z0-9_-]+)", dl_url)
             if m:
@@ -431,31 +644,32 @@ def run_edit_video_job(job_id: str, input_path: str, drive_url: str, style: str,
                     f.write(ch)
 
         if not src or not os.path.exists(src):
-            JOBS[job_id]["status"] = "Failed: Video file not found"
+            JOBS[job_id]["status"] = "❌ Video file nahi mili"
             JOBS[job_id]["done"] = True
             return
 
-        JOBS[job_id]["status"] = "Applying Pro AI Editing (9:16 + Vibrant)..."
-        vf = "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,eq=contrast=1.08:saturation=1.22"
+        JOBS[job_id]["status"] = "Pro 9:16 Color Grade + Audio Mastering chal rahi hai..."
+        vf = "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,eq=contrast=1.10:saturation=1.24,vignette=PI/5"
         if "cinematic" in (style + custom_note).lower():
-            vf = "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,eq=contrast=1.12:saturation=1.15:brightness=-0.02"
+            vf = "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,eq=contrast=1.14:saturation=1.15:brightness=-0.03,vignette=PI/4"
 
         filename = f"edited_{int(time.time())}.mp4"
         out_path = str(VIDEOS_DIR / filename)
         cmd = [
-            "ffmpeg", "-y", "-i", src,
+            "ffmpeg", "-y", "-threads", "2", "-i", src,
             "-vf", vf,
+            "-af", "highpass=f=75,loudnorm=I=-14:TP=-1.5:LRA=11",
             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "128k",
+            "-c:a", "aac", "-b:a", "160k",
             out_path,
         ]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         cleanup_old_videos()
-        JOBS[job_id]["status"] = "Done! Pro Edited Ready"
+        JOBS[job_id]["status"] = "✅ Pro Edited Video Ready!"
         JOBS[job_id]["video"] = filename
         JOBS[job_id]["done"] = True
     except Exception as e:
-        JOBS[job_id]["status"] = f"Edit error: {str(e)[:70]}"
+        JOBS[job_id]["status"] = f"❌ Edit error: {str(e)[:75]}"
         JOBS[job_id]["done"] = True
     finally:
         if input_path and os.path.exists(input_path):
@@ -468,20 +682,36 @@ def run_edit_video_job(job_id: str, input_path: str, drive_url: str, style: str,
 
 def start_short_task(topic: str) -> str:
     jid = uuid.uuid4().hex[:8]
-    JOBS[jid] = {"id": jid, "topic": topic, "status": "Starting...", "done": False, "video": ""}
+    JOBS[jid] = {"id": jid, "topic": topic, "status": "Queued...", "done": False, "video": ""}
     threading.Thread(target=run_viral_shorts_job, args=(jid, topic), daemon=True).start()
     return jid
 
 
 @app.get("/", response_class=HTMLResponse)
 def studio_home():
-    gemini_st = "CONNECTED ✅" if GEMINI_API_KEY else "MISSING KEY ❌"
-    pixabay_st = "REAL HD PIXABAY CLIPS ✅" if PIXABAY_API_KEY else "FALLBACK MODE"
+    key_mode = "AQ (Vertex Express)" if GEMINI_API_KEY.startswith("AQ.") else ("AIza (AI Studio)" if GEMINI_API_KEY else "MISSING ❌")
+    voice_st = "ELEVENLABS STUDIO HUMAN VOICE ✅" if ELEVENLABS_API_KEY else "EDGE NEURAL HINDI + MIC MASTERING ✅"
+    footage_st = "PEXELS 9:16 + PIXABAY HD ✅" if PEXELS_API_KEY else "PIXABAY HD (Pexels key add karne par 2x better)"
     return (
         HTML_PAGE
-        .replace("__GEMINI_STATUS__", gemini_st)
-        .replace("__PIXABAY_STATUS__", pixabay_st)
+        .replace("__GEMINI_STATUS__", f"READY ({key_mode})")
+        .replace("__VOICE_STATUS__", voice_st)
+        .replace("__FOOTAGE_STATUS__", footage_st)
     )
+
+
+@app.get("/api/test")
+def api_test():
+    txt, g_err = call_gemini("Sirf 'OK' likho.")
+    work = tempfile.mkdtemp()
+    v_ok, v_info = generate_pro_voice("Namaste Yogesh, Jarvis Pro Studio ready hai.", os.path.join(work, "t.mp3"))
+    shutil.rmtree(work, ignore_errors=True)
+    return {
+        "gemini_ok": bool(txt),
+        "gemini_info": "Connected ✅" if txt else f"Failed ❌: {g_err}",
+        "voice_ok": v_ok,
+        "voice_info": f"Working ✅ ({v_info})" if v_ok else f"Failed ❌: {v_info}",
+    }
 
 
 @app.get("/api/state")
@@ -578,44 +808,42 @@ async def jarvis_webhook(request: Request):
     if not msg or low in ("test", "ping", "hello test"):
         return {
             "ok": True,
-            "reply": "JARVIS Cloud Studio v3.0 connected hai Yogesh! Synced Voice + Captions ready hain.",
+            "reply": "JARVIS Pro Studio v4.0 connected hai Yogesh! Real Facts + Studio Voice + Pop Captions ready hain.",
         }
 
-    # Status query
     if any(k in low for k in ["bani", "status", "ready", "kya hua", "check reel"]):
         latest = list(JOBS.values())[-1] if JOBS else None
         if latest:
             if latest.get("done") and latest.get("video"):
                 return {
                     "ok": True,
-                    "reply": f"Yogesh, '{latest['topic']}' reel ready hai! Studio kholo aur download karo: https://jarvis-cloud-bridge-9hu8.onrender.com/videos/{latest['video']}",
+                    "reply": f"Yogesh, '{latest['topic']}' Pro Reel ready hai! Download link: https://jarvis-cloud-bridge-9hu8.onrender.com/videos/{latest['video']}",
                 }
-            return {"ok": True, "reply": f"Abhi render chal raha hai ({latest['topic']}): {latest['status']}"}
-        return {"ok": True, "reply": "Abhi koi active job nahi hai Yogesh. Topic bolo, main 35s HD reel bana deta hoon!"}
+            return {"ok": True, "reply": f"Status ({latest['topic']}): {latest['status']}"}
+        return {"ok": True, "reply": "Abhi koi active reel nahi hai Yogesh. Topic bolo, main Pro HD Reel bana deta hoon!"}
 
-    # Link-to-Reel
     url_match = re.search(r"https?://\S+", msg)
     if url_match:
         url = url_match.group(0)
         jid = uuid.uuid4().hex[:8]
         JOBS[jid] = {"id": jid, "topic": "Link-to-Reel", "status": "Analyzing link...", "done": False, "video": ""}
         threading.Thread(target=run_link_to_reel_job, args=(jid, url), daemon=True).start()
-        return {"ok": True, "reply": "Link mil gaya Yogesh! Trending style mein nayi synced Hindi HD Reel bana raha hoon."}
+        return {"ok": True, "reply": "Link mil gaya Yogesh! Pro v4.0 style mein nayi HD Reel ban rahi hai."}
 
-    # Video / Short / Reel creation
     if any(k in low for k in ["short", "reel", "video", "bana"]):
         topic = clean_topic(msg)
         start_short_task(topic)
         return {
             "ok": True,
-            "reply": f"Shuru kar diya Yogesh! '{topic}' par 35-40s ki synced Hindi voice + viral captions HD Reel ban rahi hai. 45 sec baad Studio mein dekh lena.",
+            "reply": f"Shuru kar diya Yogesh! '{topic}' par Pro v4.0 HD Reel (real facts + fast cuts + pop captions) ban rahi hai.",
         }
 
-    # General AI Brain fallback (so JARVIS phone app NEVER fails on Gemini!)
-    ai_reply = call_gemini(f"Tum JARVIS ho, Yogesh ke friendly smart Hinglish AI assistant. Short, helpful Hinglish mein jawab do:\nUser: {msg}")
+    ai_reply, ai_err = call_gemini(
+        f"Tum JARVIS ho, Yogesh ke smart Hinglish AI assistant. Short, clear aur helpful Hinglish mein jawab do:\nUser: {msg}"
+    )
     if ai_reply:
         return {"ok": True, "reply": ai_reply}
-    return {"ok": True, "reply": "Command mil gaya Yogesh! Reel banane ke liye bolo: 'space fact par short banao'."}
+    return {"ok": True, "reply": f"Cloud AI abhi connect nahi hua ({ai_err[:60]}). Studio mein Test AI dabakar key check karo."}
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -623,43 +851,48 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>JARVIS Pro Studio v3.0</title>
+<title>JARVIS Pro Studio v4.0</title>
 <style>
-  body { background:#0b071a; color:#f3efff; font-family:system-ui,sans-serif; margin:0; padding:16px; }
+  body { background:#090616; color:#f3efff; font-family:system-ui,sans-serif; margin:0; padding:16px; }
   .wrap { max-width:680px; margin:0 auto; }
   h1 { font-size:20px; margin:0 0 12px; color:#fff; }
-  .card { background:#150e2e; border:1px solid #35236b; border-radius:14px; padding:14px; margin-bottom:14px; }
-  .status { font-size:13px; line-height:1.7; color:#d5ccff; }
-  input, select, textarea { width:100%; box-sizing:border-box; background:#0d0820; color:#fff; border:1px solid #412d7d; border-radius:10px; padding:11px; margin:6px 0 10px; font-size:14px; }
+  .card { background:#140d2b; border:1px solid #35236b; border-radius:14px; padding:14px; margin-bottom:14px; }
+  .status { font-size:13px; line-height:1.75; color:#d8d0ff; }
+  input, select, textarea { width:100%; box-sizing:border-box; background:#0b071d; color:#fff; border:1px solid #412d7d; border-radius:10px; padding:11px; margin:6px 0 10px; font-size:14px; }
   button { width:100%; background:linear-gradient(90deg,#7c3aed,#a855f7); color:#fff; border:none; border-radius:10px; padding:12px; font-weight:700; font-size:14px; cursor:pointer; }
-  .job { background:#1c133b; border:1px solid #3d2a78; border-radius:10px; padding:10px; margin-bottom:8px; font-size:13px; }
-  .vid-card { background:#150e2e; border:1px solid #35236b; border-radius:12px; padding:12px; margin-bottom:14px; }
-  video { width:100%; max-height:460px; border-radius:10px; background:#000; }
+  .btn-sub { background:#23174a; border:1px solid #5b3fd1; margin-top:8px; padding:9px; font-size:13px; }
+  .job { background:#1b1238; border:1px solid #3d2a78; border-radius:10px; padding:10px; margin-bottom:8px; font-size:13px; }
+  .vid-card { background:#140d2b; border:1px solid #35236b; border-radius:12px; padding:12px; margin-bottom:14px; }
+  video { width:100%; max-height:480px; border-radius:10px; background:#000; }
   .dl { display:block; text-align:center; background:#8b5cf6; color:#fff; text-decoration:none; padding:10px; border-radius:9px; margin-top:8px; font-weight:700; }
+  #testOut { margin-top:8px; font-size:12px; color:#fde047; white-space:pre-line; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>⚡ JARVIS Pro Auto-Video Studio v3.0 (Synced HD)</h1>
+  <h1>⚡ JARVIS Pro Editor Studio v4.0</h1>
   <div class="card status">
-    Gemini AI Brain: <b>__GEMINI_STATUS__</b><br>
-    HD Footage Engine: <b>__PIXABAY_STATUS__</b><br>
-    Voice + Caption Sync: <b>SCENE-LOCKED PRO (35-40s Zero Silence) ✅</b>
+    Director AI: <b>__GEMINI_STATUS__</b><br>
+    Studio Voice: <b>__VOICE_STATUS__</b><br>
+    Footage Engine: <b>__FOOTAGE_STATUS__</b><br>
+    Editing Style: <b>14 Fast Cuts + Pop Captions + Ambient BGM ✅</b>
+    <button class="btn-sub" onclick="runDiag()">🧪 TEST AI & VOICE ENGINE</button>
+    <div id="testOut"></div>
   </div>
 
   <div class="card">
-    <b>✨ Instant Viral Shorts / Link-to-Reel</b>
-    <input id="topic" placeholder="Topic likho (e.g. Space ke 3 shocking facts) YA YouTube/Insta link paste karo...">
-    <button onclick="genShort()">🎬 GENERATE SYNCED HD SHORTS</button>
+    <b>🎬 Pro Viral Reel / Link-to-Reel Banao</b>
+    <input id="topic" placeholder="Topic likho (e.g. Black hole ke 3 shocking facts) YA YouTube/Insta link paste karo...">
+    <button onclick="genShort()">⚡ GENERATE PRO v4.0 REEL</button>
   </div>
 
   <div class="card">
-    <b>✂️ Upload & Edit My Video (Up to 300MB / Drive Link)</b>
+    <b>✂️ Upload & Pro Edit My Video (Up to 300MB / Drive Link)</b>
     <input type="file" id="vidFile" accept="video/*">
     <input id="driveUrl" placeholder="YA Google Drive / Direct Video Link paste karo...">
     <select id="style">
-      <option>Trending Reels / Shorts (9:16 + Vibrant)</option>
-      <option>Cinematic Dark Look (9:16)</option>
+      <option>Trending Reels / Shorts (9:16 + Vibrant + Audio Master)</option>
+      <option>Cinematic Dark Look (9:16 + Vignette)</option>
     </select>
     <textarea id="note" rows="2" placeholder="Editing instructions..."></textarea>
     <button id="editBtn" onclick="startEdit()">🚀 START PRO AI EDITING</button>
@@ -671,12 +904,24 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 
   <div>
-    <b>🎬 Ready Videos (Download)</b>
+    <b>🎬 Ready Pro Videos</b>
     <div id="vidsBox" style="margin-top:8px;">Loading...</div>
   </div>
 </div>
 
 <script>
+async function runDiag() {
+  const out = document.getElementById('testOut');
+  out.innerText = 'Checking Gemini AI & Studio Voice...';
+  try {
+    const r = await fetch('/api/test');
+    const d = await r.json();
+    out.innerText = `Gemini: ${d.gemini_info}\nVoice: ${d.voice_info}`;
+  } catch (e) {
+    out.innerText = 'Test failed: ' + e;
+  }
+}
+
 async function genShort() {
   const t = document.getElementById('topic').value.trim();
   if (!t) return alert('Topic ya link likho!');
@@ -724,7 +969,7 @@ async function refreshState() {
     const d = await r.json();
     const jb = document.getElementById('jobsBox');
     jb.innerHTML = d.jobs.length ? d.jobs.map(j =>
-      `<div class="job"><b>${j.done ? '✅' : '⏳'} ${j.topic}</b><br>${j.status}</div>`
+      `<div class="job"><b>${j.done ? '🏁' : '⏳'} ${j.topic}</b><br>${j.status}</div>`
     ).join('') : '<div style="opacity:.7">Abhi koi job nahi hai.</div>';
 
     const key = d.videos.map(v => v.name).join(',');

@@ -1,6 +1,6 @@
 fastapi
 uvicorn
 requests
-edge-tts
+edge-tts>=6.1.12
 python-multipart
 yt-dlp
