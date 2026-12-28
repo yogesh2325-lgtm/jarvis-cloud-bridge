@@ -990,3 +990,5 @@ setInterval(refreshState, 4000);
 </body>
 </html>
 """
+
+from gemini_helper import call_gemini
