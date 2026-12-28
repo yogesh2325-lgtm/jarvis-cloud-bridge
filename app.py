@@ -1004,6 +1004,61 @@ async def api_start_edit(request: Request):
     return {"ok": True, "job_id": jid}
 
 
+@app.get("/tts")
+@app.post("/tts")
+async def jarvis_swara_tts(request: Request):
+    import edge_tts
+    from fastapi.responses import Response
+
+    text = ""
+    voice = "hi-IN-SwaraNeural"
+    rate = "+4%"
+    pitch = "+3Hz"
+    token = (
+        request.headers.get("X-Jarvis-Token")
+        or request.headers.get("Authorization", "").replace("Bearer ", "").strip()
+        or request.query_params.get("token", "")
+    )
+
+    if request.method == "POST":
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        token = body.get("token") or token
+        text = str(body.get("text") or body.get("message") or "").strip()
+        voice = str(body.get("voice") or voice).strip() or "hi-IN-SwaraNeural"
+        rate = str(body.get("rate") or rate).strip() or "+4%"
+        pitch = str(body.get("pitch") or pitch).strip() or "+3Hz"
+    else:
+        text = str(request.query_params.get("text") or "Namaste Yogesh! Main tumhari nayi cute AI voice Swara bol rahi hoon.").strip()
+        voice = str(request.query_params.get("voice") or voice).strip() or "hi-IN-SwaraNeural"
+        rate = str(request.query_params.get("rate") or rate).strip() or "+4%"
+        pitch = str(request.query_params.get("pitch") or pitch).strip() or "+3Hz"
+
+    if SECRET_TOKEN and token and token != SECRET_TOKEN:
+        return JSONResponse({"error": "Invalid token"}, status_code=403)
+
+    clean = re.sub(r"https?://\S+", "", text)
+    clean = re.sub(r"[*#`_~<>]+", " ", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()[:900]
+    if not clean:
+        return JSONResponse({"error": "Empty text"}, status_code=400)
+
+    try:
+        comm = edge_tts.Communicate(clean, voice=voice, rate=rate, pitch=pitch)
+        chunks = []
+        async for chunk in comm.stream():
+            if chunk.get("type") == "audio":
+                chunks.append(chunk["data"])
+        audio_bytes = b"".join(chunks)
+        if not audio_bytes:
+            return JSONResponse({"error": "No audio generated"}, status_code=500)
+        return Response(content=audio_bytes, media_type="audio/mpeg")
+    except Exception as e:
+        return JSONResponse({"error": f"TTS failed: {str(e)[:120]}"}, status_code=500)
+
+
 @app.post("/jarvis")
 async def jarvis_webhook(request: Request):
     try:
