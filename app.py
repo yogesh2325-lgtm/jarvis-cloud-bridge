@@ -15,8 +15,9 @@ import edge_tts
 from fastapi import FastAPI, Request, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from gemini_helper import call_gemini, call_gemini_vision
+from web_brain import answer_tutor, answer_web_ai, answer_busy_caller, plan_screen_action
 
-app = FastAPI(title="JARVIS Pro Studio v4.4")
+app = FastAPI(title="JARVIS Pro Studio v5.3")
 
 SECRET_TOKEN = os.environ.get("JARVIS_TOKEN", "yogesh123").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -1028,10 +1029,26 @@ async def jarvis_webhook(request: Request):
     ).strip()
 
     low = msg.lower()
+    mode = str(body.get("mode", "")).strip().lower()
+
+    if mode == "screen_agent":
+        plan = plan_screen_action(
+            msg,
+            str(body.get("active_app", "")),
+            str(body.get("screen_ui", "")),
+            str(body.get("history", "")),
+        )
+        return {"ok": True, "reply": plan.get("message", ""), "plan": plan}
+
+    if mode == "busy_reply":
+        cname = str(body.get("caller_name", "Caller")).strip() or "Caller"
+        sms_r, summ = answer_busy_caller(cname, msg)
+        return {"ok": True, "reply": summ, "sms_reply": sms_r, "summary": summ}
+
     if not msg or low in ("test", "ping", "hello test"):
         return {
             "ok": True,
-            "reply": "JARVIS Pro Studio v4.4 connected hai Yogesh! Real Facts + Studio Voice + Reference Reel Style Clone ready hain.",
+            "reply": "JARVIS Pro Studio v5.3 connected hai Yogesh! Screen Agent + Tutor + Live Web AI + Pro Reels sab ready hain.",
         }
 
     if any(k in low for k in ["bani", "status", "ready", "kya hua", "check reel"]):
@@ -1051,22 +1068,23 @@ async def jarvis_webhook(request: Request):
         jid = uuid.uuid4().hex[:8]
         JOBS[jid] = {"id": jid, "topic": "Link-to-Reel", "status": "Analyzing link...", "done": False, "video": ""}
         threading.Thread(target=run_link_to_reel_job, args=(jid, url), daemon=True).start()
-        return {"ok": True, "reply": "Link mil gaya Yogesh! Pro v4.4 style mein nayi HD Reel ban rahi hai."}
+        return {"ok": True, "reply": "Link mil gaya Yogesh! Pro v5.3 style mein nayi HD Reel ban rahi hai."}
 
-    if any(k in low for k in ["short", "reel", "video", "bana"]):
+    is_tutor = mode == "tutor" or any(k in low for k in ["ncert", "rbse", "class 10", "scienceverse", "chapter", "path", "paath"])
+    if is_tutor and mode != "video":
+        return {"ok": True, "reply": answer_tutor(msg)}
+
+    has_vid_word = any(k in low for k in ["short", "reel", "video", "वीडियो", "रील"])
+    has_make_word = any(k in low for k in ["bana", "bna", "create", "creat", "make", "generate", "बना"])
+    if mode == "video" or (has_vid_word and has_make_word):
         topic = clean_topic(msg)
         start_short_task(topic)
         return {
             "ok": True,
-            "reply": f"Shuru kar diya Yogesh! '{topic}' par Pro v4.4 HD Reel ban rahi hai.",
+            "reply": f"Shuru kar diya Yogesh! '{topic}' par Pro v5.3 HD Reel Render Studio mein ban rahi hai. 1 minute baad 'reel bani kya' bolna!",
         }
 
-    ai_reply, ai_err = call_gemini(
-        f"Tum JARVIS ho, Yogesh ke smart Hinglish AI assistant. Short, clear aur helpful Hinglish mein jawab do:\nUser: {msg}"
-    )
-    if ai_reply:
-        return {"ok": True, "reply": ai_reply}
-    return {"ok": True, "reply": f"Cloud AI abhi connect nahi hua ({ai_err[:60]})."}
+    return {"ok": True, "reply": answer_web_ai(msg)}
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -1074,7 +1092,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>JARVIS Pro Studio v4.4</title>
+<title>JARVIS Pro Studio v5.3</title>
 <style>
   body { background:#090616; color:#f3efff; font-family:system-ui,sans-serif; margin:0; padding:16px; }
   .wrap { max-width:680px; margin:0 auto; }
@@ -1096,7 +1114,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="wrap">
-  <h1>⚡ JARVIS Pro Editor Studio v4.4</h1>
+  <h1>⚡ JARVIS Pro Editor Studio v5.3</h1>
   <div class="card status">
     Director AI: <b>__GEMINI_STATUS__</b><br>
     Studio Voice: <b>__VOICE_STATUS__</b><br>
